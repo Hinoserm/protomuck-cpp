@@ -87,7 +87,7 @@ extern void prim_mccp_end(PRIM_PROTOTYPE);
                            { "DESCRTIME",             LM2,     1, prim_descrtime },             \
                            { "DESCRHOST",             LMAGE,   1, prim_descrhost },             \
                            { "DESCRUSER",             LARCH,   1, prim_descruser },             \
-                           { "DESCRIPNUM",            LM1,     1, prim_descripnum },            \
+                           { "DESCRIPNUM",            LMAGE,   1, prim_descripnum },            \
                            { "DESCRPORT",             LARCH,   1, prim_descrport },             \
                            { "DESCRCONPORT",          LARCH,   1, prim_descrconport },          \
                            { "FIRSTDESCR",            LM1,     1, prim_firstdescr },            \

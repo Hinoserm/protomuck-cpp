@@ -1,3 +1,4 @@
+#include <string>
 #include "config.h"
 
 #include "params.h"
@@ -170,7 +171,7 @@ stripspaces(char *buf, char *in)
     strcpy(buf, ptr);
     ptr = strlen(buf) + buf - 1;
 
-    while (*ptr == ' ' && ptr > buf)
+    while (ptr > buf && *ptr == ' ')   /* test ptr first: buf[-1] on "" */
         *(ptr--) = '\0';
 
     return buf;
@@ -189,9 +190,12 @@ string_substitute(const char *str, const char *oldstr, const char *newstr, char 
         return buf;
     }
 
-    while (*ptr) {
+    /* Both branches must respect maxlen: unmatched characters copied
+     * after the replacements have filled buf would otherwise run off
+     * the end of it. */
+    while (*ptr && (ptr2 - buf) < (maxlen - 1)) {
         if (!strncmp(ptr, oldstr, len)) {
-            for (ptr3 = newstr; ((ptr2 - buf) < (maxlen - 2)) && *ptr3;)
+            for (ptr3 = newstr; ((ptr2 - buf) < (maxlen - 1)) && *ptr3;)
                 *(ptr2++) = *(ptr3++);
 
             ptr += len;
@@ -644,6 +648,10 @@ msg_unparse_macro(dbref player, dbref what, dbref perms, char *name, int argc, a
                 rest[p++] = '\r';
                 ptr++;
                 ptr++;
+            } else if (!*(ptr + 1) || p >= (maxchars - 2)) {
+                /* A trailing backslash must not step over the NUL,
+                 * and the pair needs two bytes of room. */
+                break;
             } else {
                 rest[p++] = *(ptr++);
                 rest[p++] = *(ptr++);
@@ -740,6 +748,8 @@ mesg_args(char *wbuf, argv_typ argv, char ulv, char sep, char dlv, char quot, in
         if (buf[r] == '\0') {
             return (-1);
         } else if (buf[r] == '\\') {
+            if (buf[r + 1] == '\0')
+                return (-1);    /* trailing backslash: don't skip the NUL */
             r++;
             continue;
         } else if (buf[r] == quot) {
@@ -815,6 +825,14 @@ mpi_debug_head(const char *how, size_t max, const char *name)
 }
 static int mesg_instr_cnt = 0;
 
+/* tp_mpi_max_commands only counts calls to built-in functions, but
+ * {lsort} with a comparator, {func} user functions and macros re-run
+ * the parser without counting: one {lsort} of 512 items parsed its
+ * comparator 130,816 times. Bound the total number of parser runs in
+ * one top-level evaluation as well. */
+#define MPI_MAX_PARSES 20000
+static int mesg_parse_cnt = 0;
+
 /******** HOOK ********/
 char *
 mesg_parse(int descr, dbref player, dbref what, dbref perms, const char *inbuf, char *outbuf, int maxchars, int mesgtyp)
@@ -833,6 +851,16 @@ mesg_parse(int descr, dbref player, dbref what, dbref perms, const char *inbuf, 
     bool showtextflag = 0;
     bool literalflag = 0;
     int argc;
+
+    if (++mesg_parse_cnt > MPI_MAX_PARSES) {
+        char *zptr = get_mvar("how");
+
+        snprintf(dbuf, sizeof(dbuf), "%s Parse limit exceeded.", zptr);
+        smnotify(descr, player, dbuf);
+        outbuf[0] = '\0';
+
+        return NULL;
+    }
 
     mesg_rec_cnt++;
     if (mesg_rec_cnt > 26) {
@@ -862,10 +890,15 @@ mesg_parse(int descr, dbref player, dbref what, dbref perms, const char *inbuf, 
     }
 
     strcpy(wbuf, inbuf);
-    memset(outbuf, 0, maxchars);
+    /* Was a memset of the whole 64KB on every parse, the main cost of
+     * the loops above. Every exit terminates outbuf at q or returns
+     * NULL, so only the start needs clearing. */
+    outbuf[0] = '\0';
     for (p = q = 0; wbuf[p] && (p < maxchars - 1) && q < (maxchars - 1); p++) {
         if (wbuf[p] == '\\') {
             p++;
+            if (!wbuf[p])
+                break;          /* trailing backslash: stop at the NUL */
             showtextflag = 1;
             if (wbuf[p] == 'r') {
                 outbuf[q++] = '\r';
@@ -1011,7 +1044,16 @@ mesg_parse(int descr, dbref player, dbref what, dbref perms, const char *inbuf, 
 
                             return NULL;
                         } else {
+                            /* Functions that declare variables ({with},
+                             * {for}, {filter}, {fold}...) only pop them
+                             * on success; an abort left entries pointing
+                             * into their dead stack frames. Put varc
+                             * back whatever the function did. */
+                            int saved_varc = varc;
+
                             ptr = mfun_list[s].mfn(descr, player, what, perms, argc, argv, buf, mesgtyp);
+                            if (varc > saved_varc)
+                                varc = saved_varc;
                             if (!ptr) {
                                 outbuf[q] = '\0';
                                 return NULL;
@@ -1102,6 +1144,11 @@ mesg_parse(int descr, dbref player, dbref what, dbref perms, const char *inbuf, 
 char *
 do_parse_mesg_2(int descr, dbref player, dbref what, dbref perms, const char *inbuf, const char *abuf, char *outbuf, int mesgtyp)
 {
+    /* see do_parse_mesg: the property behind inbuf may be replaced
+     * while the MPI runs */
+    std::string inbuf_copy(inbuf ? inbuf : "");
+
+    inbuf = inbuf_copy.c_str();
 
     char howvar[BUFFER_LEN];
     char cmdvar[BUFFER_LEN];
@@ -1113,6 +1160,7 @@ do_parse_mesg_2(int descr, dbref player, dbref what, dbref perms, const char *in
     int mfunccnt = funcc;
     int tmprec_cnt = mesg_rec_cnt;
     int tmpinst_cnt = mesg_instr_cnt;
+    int tmpparse_cnt = mesg_parse_cnt;
 
     if (tp_do_mpi_parsing) {
         *outbuf = '\0';         // memset(outbuf, 0, sizeof(outbuf));
@@ -1150,6 +1198,7 @@ do_parse_mesg_2(int descr, dbref player, dbref what, dbref perms, const char *in
         free_mfuncs(mfunccnt);
         mesg_rec_cnt = tmprec_cnt;
         mesg_instr_cnt = tmpinst_cnt;
+        mesg_parse_cnt = tmpparse_cnt;
 
         strcpy(match_cmdname, tmpcmd);
         strcpy(match_args, tmparg);
@@ -1163,6 +1212,13 @@ do_parse_mesg_2(int descr, dbref player, dbref what, dbref perms, const char *in
 char *
 do_parse_mesg(int descr, dbref player, dbref what, const char *inbuf, const char *abuf, char *outbuf, int mesgtyp)
 {
+    /* inbuf is usually a property's own storage (a description, say),
+     * and MPI such as {store} can replace that very property while it
+     * runs, freeing the text; the strcmp below then read freed memory.
+     * Work from a private copy. */
+    std::string inbuf_copy(inbuf ? inbuf : "");
+
+    inbuf = inbuf_copy.c_str();
     if (tp_do_mpi_parsing && (tp_mpi_needflag ? Meeper(what) : 1)) {
         char *tmp = NULL;
         struct timeval st, et;

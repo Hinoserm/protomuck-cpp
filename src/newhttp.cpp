@@ -67,6 +67,10 @@ xff_ipv4(const std::string &s, int *out)
     return true;
 }
 
+/* most web/websocket connections one address may hold at once */
+#define MAX_WEB_PER_ADDR 4
+extern struct descriptor_data *descriptor_list;
+
 /* Is this (host-order) address in web_trusted_proxies? */
 static bool
 xff_trusted(int addr)
@@ -113,9 +117,24 @@ http::apply_forwarded_for(void)
     if (!d->hu || !d->hu->h || !xff_trusted(d->hu->h->a))
         return true;
 
+    /* Header names are stored case-sensitively, so "x-forwarded-for"
+     * sent by the client and "X-Forwarded-For" added by a proxy that
+     * appends its own line were two entries, and the client's sorted
+     * last and won. The original order is lost, so when more than one
+     * spelling is present the chain can't be trusted: keep the proxy's
+     * address. */
+    int xff_count = 0;
+
     for (const auto &f : this->fields)
-        if (!strcasecmp(f.first.c_str(), "X-Forwarded-For"))
+        if (!strcasecmp(f.first.c_str(), "X-Forwarded-For")) {
             xff = f.second;
+            xff_count++;
+        }
+    if (xff_count > 1) {
+        this->log(2, "XFF: descr {}: {} X-Forwarded-For spellings; ignored\n",
+                  d->descriptor, xff_count);
+        return true;
+    }
     if (xff.empty())
         return true;
 
@@ -179,6 +198,8 @@ http::apply_forwarded_for(void)
 #include "tune.h"
 #include "cgi.h"
 #include "mpi.h"
+#include <climits>
+#include <new>
 
 #ifdef MCCP_ENABLED
 void mccp_start(struct descriptor_data *d, int version);
@@ -304,8 +325,30 @@ http::http(struct descriptor_data *d)
 
     this->d = d;
 
-    if (tp_web_max_users && httpucount++ > tp_web_max_users)
+    if (tp_web_max_users && httpucount++ > tp_web_max_users) {
         this->senderror(503, "Too many users connected to service.");
+        return;
+    }
+
+    /* One address could hold every one of web_max_users slots (eleven
+     * idle pre-login websockets locked the web port for everyone), so
+     * no single address may hold more than MAX_WEB_PER_ADDR of them.
+     * Loopback and trusted proxies are exempt: behind a proxy every
+     * visitor shares that address. */
+    if (d->hu && d->hu->h) {
+        int addr = d->hu->h->a;
+        bool loopback = ((unsigned) addr >> 24) == 127;
+
+        if (!loopback && !xff_trusted(addr)) {
+            int same = 0;
+
+            for (struct descriptor_data *o = descriptor_list; o; o = o->next)
+                if (o != d && o->type == CT_HTTP && o->hu && o->hu->h && o->hu->h->a == addr)
+                    same++;
+            if (same >= MAX_WEB_PER_ADDR)
+                this->senderror(503, "Too many connections from your address.");
+        }
+    }
 }
 
 http::~http(void)
@@ -418,8 +461,16 @@ http::mimelookup(const char *ext) const
 {
     if (fields.count("Host")) {
         std::string & s = fields["Host"];
+        bool ok = s.length() > 0 && s.length() < 256;
 
-        if (s.length())
+        /* The Host header is the client's to choose and goes into error,
+         * redirect and listing pages unescaped. Accept only what a host
+         * name (and port, or bracketed IPv6) can contain. */
+        for (char c : s)
+            if (!(isalnum((unsigned char) c) || c == '.' || c == '-' || c == ':'
+                  || c == '[' || c == ']'))
+                ok = false;
+        if (ok)
             return s.c_str();
     }
 
@@ -566,6 +617,12 @@ char *
 http::parsempi(dbref what, const char *yerf, char *buf)
 {
     this->flags |= HS_MPI;
+
+    /* {&arg} and {&cmd} are seeded from these globals, which still held
+     * the last command anyone typed (an @password line, a page...), so
+     * a page using {&arg} showed it to every web visitor. */
+    *match_args = '\0';
+    strcpy(match_cmdname, "(WWW)");
 
     if (yerf)
         return (do_parse_mesg(d->descriptor, OWNER(what), what, yerf, "WWW", buf, 0));
@@ -886,6 +943,7 @@ int
         stk_array *nw = new_array_dictionary();
 
         this->fr = tmpfr;
+        this->fr_pid = tmpfr->pid;
 
         array_set_strkey_intval(&nw, "caller_pid", tmpfr->pid);
         array_set_strkey_intval(&nw, "descr", tmpfr->descr);
@@ -982,6 +1040,15 @@ int
         return 0;
 
     if (tp_web_max_filesize && i > (tp_web_max_filesize * 1024L)) {
+        /* descr_sendfile has already opened the file and set d->dfile;
+         * left in place, the main loop streamed the whole file out
+         * after the error page, and decremented httpfcount, which this
+         * path never incremented. */
+        if (d->dfile) {
+            fclose(d->dfile->fp);
+            delete d->dfile;
+            d->dfile = NULL;
+        }
         this->senderror(500, "Requested file too large.");
         return 1;
     }
@@ -1040,7 +1107,8 @@ void
     queue_text(d,
                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\r\n"
                "<html><head>\r\n<title>Index of /{}</title>\r\n</head><body>"
-               "\r\n<h1>Index of /{}</h1>\r\n<pre>   Name                    " "       Last modified           Size<hr />\r\n", this->newdest, this->newdest);
+               "\r\n<h1>Index of /{}</h1>\r\n<pre>   Name                    " "       Last modified           Size<hr />\r\n",
+               html_escape(this->newdest.c_str()), html_escape(this->newdest.c_str()));
 
     while ((dp = readdir(df))) {
         if (*(dp->d_name) != '.') {
@@ -1062,7 +1130,8 @@ void
             }
 
             i = 30 - (int) buf.size();
-            queue_text(d, "   <a href=\"{}\">{}</a>{:<{}} {:<24} {}\r\n", escape_url(("/" + this->newdest + buf).c_str()), buf, "", i < 0 ? 0 : i, tbuf, buf2);
+            /* file names go into the page as text: escape them */
+            queue_text(d, "   <a href=\"{}\">{}</a>{:<{}} {:<24} {}\r\n", escape_url(("/" + this->newdest + buf).c_str()), html_escape(buf.c_str()), "", i < 0 ? 0 : i, tbuf, buf2);
         }
     }
 
@@ -1411,12 +1480,22 @@ void
             this->flags |= HS_BODY;
             /* Content-Length can be zero, which is perfectly legal. */
             /* If it is, just continue through to http_finish(). */
-            if ((this->body.elen = atoi(f.c_str()))) {
+            /* atoi into an int was undefined past INT_MAX, and with
+             * web_max_filesize 0 an elen near INT_MAX made elen + 2
+             * overflow; plain new also threw instead of returning NULL,
+             * which nothing caught. */
+            long long clen = strtoll(f.c_str(), NULL, 10);
+
+            if (clen > INT_MAX - 2) {
+                this->senderror(413, "Message body too large.");
+                return;
+            }
+            if ((this->body.elen = (int) clen)) {
                 if (this->body.elen < 0) { /* It -can- be 0, but not below zero. */
                     this->senderror(400, "A malformed request was sent to the server.");
                 } else if (tp_web_max_filesize && this->body.elen > (tp_web_max_filesize * 1024L)) {
                     this->senderror(413, "Message body too large.");
-                } else if (!(this->body.data = new char[this->body.elen + 2])) {
+                } else if (!(this->body.data = new (std::nothrow) char[this->body.elen + 2])) {
                     this->senderror(413, "Not enough memory.");
                 }
 
@@ -1773,7 +1852,8 @@ http::process_ws_message(const std::string &text)
 
                 packet.push_back('\0');
                 packet += data.dump(-1, ' ', true);
-                queue_sideband_input(d, packet.data(), (int) packet.size());
+                if (!queue_sideband_input(d, packet.data(), (int) packet.size()))
+                    sideband_error(cmd, "input queue full");
                 return;
             }
 
@@ -1871,6 +1951,14 @@ http::ws_process_output(void)
  * unit, so it reads as an interface that callers cannot actually use. */
 void http::ws_add_to_queue(const std::string& in, dbref orig, std::string tag)
 {
+    /* Ordinary text has no cap of its own (telnet output is trimmed
+     * at max_output by queue_write). A client that never reads would
+     * grow this without limit, so text past max_output is dropped.
+     * Sideband packets are bounded by their own check before here. */
+    if (tag == "SYS"
+        && (size_t) d->output_size + ws_q_bytes + in.size() > (size_t) tp_max_output)
+        return;
+
     struct ws_queue* q = new struct ws_queue;
 
     q->next = NULL;
@@ -2139,6 +2227,16 @@ void http::send_ws_frame(const std::string& payload, unsigned char opcode)
      * sends it and only then sets the flag. */
     if (ws_close_sent)
         return;
+
+    /* A Ping flood from a client that never reads queued a Pong per
+     * Ping without limit: skip Pongs while output is backed up, and
+     * drop a connection whose backlog passes a hard ceiling. */
+    if (opcode == 10 && d->output_size > tp_max_output)
+        return;
+    if ((size_t) d->output_size + payload.length() > (size_t) tp_max_output * 64) {
+        d->booted = 1;
+        return;
+    }
 
     out.reserve(payload.length() + 4);
     /* FIN plus the opcode. Text (1) is the default and is all the

@@ -188,7 +188,11 @@ prim_divide(PRIM_PROTOTYPE)
             }
         }
     } else {
-        if (oper[0].data.number) {
+        if (oper[0].data.number == -1) {
+            /* INT64_MIN / -1 traps with SIGFPE, which bails the server;
+             * negate in unsigned arithmetic, which wraps */
+            result = (MUFINT) (0ULL - (unsigned long long) oper[1].data.number);
+        } else if (oper[0].data.number) {
             result = oper[1].data.number / oper[0].data.number;
         } else {
             result = 0;
@@ -211,10 +215,10 @@ prim_mod(PRIM_PROTOTYPE)
 
     if ((!arith_type(&oper[1], &oper[0])) || (oper[0].type == PROG_FLOAT) || (oper[1].type == PROG_FLOAT))
         abort_interp("Invalid argument type.");
-    if (oper[0].data.number)
+    if (oper[0].data.number && oper[0].data.number != -1)
         result = oper[1].data.number % oper[0].data.number;
     else
-        result = 0;
+        result = 0;             /* x % -1 is 0; INT64_MIN % -1 traps */
     tmp = oper[1].type;
 
     push(arg, top, tmp, MIPSCAST & result);

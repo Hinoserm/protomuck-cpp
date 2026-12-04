@@ -23,6 +23,10 @@
 #include "interp.h"
 #include "newhttp.h"            /* hinoserm */
 #include "netresolve.h"         /* hinoserm */
+#ifdef USE_SSL
+#include <openssl/err.h>
+#endif
+#include <unordered_map>
 #ifdef UTF8_SUPPORT
 # include <locale.h>
 #endif
@@ -39,8 +43,8 @@ int  crt_last_len;
 int  crt_last_player; */
 int crt_connect_count = 0;
 
-char restart_message[BUFFER_LEN];
-char shutdown_message[BUFFER_LEN];
+std::string restart_message;
+std::string shutdown_message;
 std::atomic_int shutdown_flag = 0;
 std::atomic_int restart_flag = 0;
 int total_loggedin_connects = 0;
@@ -99,7 +103,7 @@ struct udp_frame udp_sockets[34];
 int udp_count;
 #endif
 
-void parse_connect(const char *msg, char *command, char *user, char *pass);
+static void parse_connect(const char *msg, std::string &command, std::string &user, std::string &pass);
 void check_connect(struct descriptor_data *d, const char *msg);
 void dump_users(struct descriptor_data *d, char *user);
 void announce_disconnect(struct descriptor_data *);
@@ -403,8 +407,8 @@ main(int argc, char **argv)
     }
 #endif
 
-    strcpy(restart_message, "\r\nServer restarting, be back in a few!\r\n");
-    strcpy(shutdown_message, "\r\nServer shutting down, be back in a few!\r\n");
+    restart_message = "\r\nServer restarting, be back in a few!\r\n";
+    shutdown_message = "\r\nServer shutting down, be back in a few!\r\n";
     time(&current_systime);
     init_descriptor_lookup();
     init_descr_count_lookup();
@@ -773,9 +777,9 @@ main(int argc, char **argv)
         shovechars();
 
         if (restart_flag) {
-            close_sockets(restart_message);
+            close_sockets(restart_message.c_str());
         } else {
-            close_sockets(shutdown_message);
+            close_sockets(shutdown_message.c_str());
         }
 
 #ifdef THREADED_SQL_SUPPORT
@@ -1592,6 +1596,11 @@ max_open_files(void)
 
     if (file_limit.rlim_cur < file_limit.rlim_max) { /* if not at max... */
         file_limit.rlim_cur = file_limit.rlim_max; /* ...set to max. */
+#  ifndef WIN32
+        /* ...but never past what select()'s fd_set can hold */
+        if (file_limit.rlim_cur > FD_SETSIZE)
+            file_limit.rlim_cur = FD_SETSIZE;
+#  endif
         setrlimit(RLIMIT_NOFILE, &file_limit);
 
         getrlimit(RLIMIT_NOFILE, &file_limit); /* See what we got. */
@@ -1644,6 +1653,7 @@ sockwrite(struct descriptor_data *d, const char *str, int len)
 #endif /* MCCP_ENABLED */
 #ifdef USE_SSL
     if (d->ssl_session) {
+        ERR_clear_error();      /* stale errors from other sessions */
         int wrote = SSL_write(d->ssl_session, str, len);
 
         if (wrote <= 0) {
@@ -1786,7 +1796,6 @@ shovechars(void)
     struct timeval sel_in, sel_out;
     int openfiles_max;
     int i;
-    char buf[2048], buf2[256];
 
 #ifdef USE_SSL
     int ssl_status_ok = 1;
@@ -1931,6 +1940,18 @@ shovechars(void)
     printf("\n");
 
     avail_descriptors = max_open_files() - 10;
+#if !defined(WIN32) && defined(RLIMIT_NOFILE)
+    {
+        struct rlimit fdlim;
+
+        if (getrlimit(RLIMIT_NOFILE, &fdlim) == 0 && fdlim.rlim_cur > FD_SETSIZE) {
+            fdlim.rlim_cur = FD_SETSIZE;
+            setrlimit(RLIMIT_NOFILE, &fdlim);
+        }
+    }
+    if (avail_descriptors > FD_SETSIZE - 10)
+        avail_descriptors = FD_SETSIZE - 10;
+#endif
 #ifdef EXPERIMENTAL_THREADING
 # ifdef WIN_VC
     CreateThread(NULL, 0, threaded_output_handler, NULL, 0, NULL);
@@ -2160,6 +2181,13 @@ shovechars(void)
 
                 read(thread_fd, &u, sizeof(uint64_t));
                 //log_status("Threaded Event Detected: %d\r\n", u);
+#ifdef SQL_SUPPORT
+                {
+                    extern void mysql_deliver_results(void);
+
+                    mysql_deliver_results();
+                }
+#endif
             }
 #endif
 
@@ -2233,6 +2261,7 @@ shovechars(void)
                 } else {
                     newd->ssl_session = SSL_new(ssl_ctx);
                     SSL_set_fd(newd->ssl_session, newd->fd);
+                    ERR_clear_error();
                     cnt = SSL_accept(newd->ssl_session);
                     if (cnt <= 0) {
                         int sslerr = SSL_get_error(newd->ssl_session, cnt);
@@ -2270,6 +2299,7 @@ shovechars(void)
                 } else {
                     newd->ssl_session = SSL_new(ssl_ctx);
                     SSL_set_fd(newd->ssl_session, newd->fd);
+                    ERR_clear_error();
                     cnt = SSL_accept(newd->ssl_session);
                     if (cnt <= 0) {
                         int sslerr = SSL_get_error(newd->ssl_session, cnt);
@@ -2322,6 +2352,8 @@ shovechars(void)
                that actually came in.
              */
             /* And which ones have input? */
+            constexpr size_t UDP_BUF = 2048;
+
             for (i = 0; i < udp_count; i++) {
                 if (FD_ISSET(udp_sockets[i].socket, &input_set)) {
                     struct inst tmpi;
@@ -2329,24 +2361,29 @@ shovechars(void)
                     struct sockaddr_in tmpaddr;
                     socklen_t tmpsz = sizeof(tmpaddr);
 
-                    /* Get the data waiting */
-                    memset(buf, 0, sizeof(buf));
-                    recvfrom(udp_sockets[i].socket, buf, sizeof(buf), 0, (struct sockaddr *) &tmpaddr, &tmpsz);
+                    /* Get the data waiting. A std::string sized to what
+                     * was read carries its own terminator, so a full
+                     * datagram can't run off the end. */
+                    std::string data(UDP_BUF, '\0');
+                    auto got = recvfrom(udp_sockets[i].socket, data.data(), (int) UDP_BUF, 0, (struct sockaddr *) &tmpaddr, &tmpsz);
+
+                    data.resize(got > 0 ? (size_t) got : 0);
                     /* And dispatch the UDP event */
-                    strncpy(buf2, inet_ntoa(tmpaddr.sin_addr), 16);
+                    std::string from = inet_ntoa(tmpaddr.sin_addr);
+                    std::string event = "UDP." + std::to_string(udp_sockets[i].portnum);
+
                     if (tp_log_sockets)
-                        log2filetime("logs/sockets", "UDP.event: pid %d, from %s, port %d\n'", udp_sockets[i].fr->pid, buf2, udp_sockets[i].portnum);
+                        log2filetime("logs/sockets", "UDP.event: pid %d, from %s, port %d\n'", udp_sockets[i].fr->pid, from.c_str(), udp_sockets[i].portnum);
                     array_set_strkey_intval(&nw, "pid", udp_sockets[i].fr->pid);
-                    array_set_strkey_strval(&nw, "from", buf2);
+                    array_set_strkey_strval(&nw, "from", from.c_str());
                     array_set_strkey_intval(&nw, "port", udp_sockets[i].portnum);
-                    array_set_strkey_strval(&nw, "data", buf);
+                    array_set_strkey_strval(&nw, "data", data.c_str());
 #ifdef IPV6
                     array_set_strkey_intval(&nw, "ipv6", 0);
 #endif
                     tmpi.type = PROG_ARRAY;
                     tmpi.data.array = nw;
-                    sprintf(buf2, "UDP.%d", udp_sockets[i].portnum);
-                    muf_event_add(udp_sockets[i].fr, buf2, &tmpi, 0);
+                    muf_event_add(udp_sockets[i].fr, event.data(), &tmpi, 0);
                     CLEAR(&tmpi);
                 }
             }
@@ -2359,22 +2396,25 @@ shovechars(void)
                     struct sockaddr_in6 tmpaddr6;
                     socklen_t tmpsz6 = sizeof(tmpaddr6);
 
-                    /* Get the data waiting */
-                    memset(buf, 0, sizeof(buf));
-                    recvfrom(udp_sockets[i].socket6, buf, sizeof(buf), 0, (struct sockaddr *) &tmpaddr6, &tmpsz6);
+                    /* Get the data waiting, into a std::string as above */
+                    std::string data(UDP_BUF, '\0');
+                    auto got = recvfrom(udp_sockets[i].socket6, data.data(), (int) UDP_BUF, 0, (struct sockaddr *) &tmpaddr6, &tmpsz6);
+
+                    data.resize(got > 0 ? (size_t) got : 0);
                     /* And dispatch the UDP event */
-                    strncpy(buf2, ip_address(tmpaddr6.sin6_addr.s6_addr), 64);
+                    std::string from = ip_address(tmpaddr6.sin6_addr.s6_addr);
+                    std::string event = "UDP." + std::to_string(udp_sockets[i].portnum);
+
                     if (tp_log_sockets)
-                        log2filetime("logs/sockets", "UDP6.event: pid %d, from %s, port %d\n'", udp_sockets[i].fr->pid, buf2, udp_sockets[i].portnum);
+                        log2filetime("logs/sockets", "UDP6.event: pid %d, from %s, port %d\n'", udp_sockets[i].fr->pid, from.c_str(), udp_sockets[i].portnum);
                     array_set_strkey_intval(&nw6, "pid", udp_sockets[i].fr->pid);
-                    array_set_strkey_strval(&nw6, "from", buf2);
+                    array_set_strkey_strval(&nw6, "from", from.c_str());
                     array_set_strkey_intval(&nw6, "port", udp_sockets[i].portnum);
-                    array_set_strkey_strval(&nw6, "data", buf);
+                    array_set_strkey_strval(&nw6, "data", data.c_str());
                     array_set_strkey_intval(&nw6, "ipv6", 1);
                     tmpi6.type = PROG_ARRAY;
                     tmpi6.data.array = nw6;
-                    sprintf(buf2, "UDP.%d", udp_sockets[i].portnum);
-                    muf_event_add(udp_sockets[i].fr, buf2, &tmpi6, 0);
+                    muf_event_add(udp_sockets[i].fr, event.data(), &tmpi6, 0);
                     CLEAR(&tmpi6);
                 }
             }
@@ -2500,6 +2540,16 @@ shovechars(void)
                      * with the rest of CT_HTTP meant an abandoned
                      * wsclient tab that never logged in held its
                      * descriptor forever. */
+#ifdef NEWHTTPD
+                    if (d->type == CT_HTTP && d->http && !d->http->websocket
+                        && !d->http->fr) {
+                        time_t age = now - d->connected_at;
+                        bool sending = d->dfile || d->output_size > 0;
+
+                        if ((!sending && age > 60) || age > 600)
+                            d->booted = 1;
+                    }
+#endif /* NEWHTTPD */
                     if (!(
 #ifdef NEWHTTPD
                              (d->type == CT_HTTP
@@ -2606,7 +2656,7 @@ descr_sendfile(struct descriptor_data *d, int start, int stop, const char *filen
 
     if (d->dfile) {
         return -2;
-    } else if ((fp = fopen(filename, "r"))) {
+    } else if ((fp = fopen(filename, "rb"))) { /* binary: text mode on Windows cut files short at CRLF or 0x1A */
         fseek(fp, 0, SEEK_END);
         if ((x = start) < 0)
             x = 0;
@@ -2930,16 +2980,19 @@ new_connection6(int port, int sock)
     } else {
         hu = host_getinfo6(addr.sin6_addr, port, addr.sin6_port);
         /* log_status("Resolved to: %s\n",hu->h->name); */
-        /* Alynna: Fix this soon!
-           if (reg_site_is_blocked(ntohl(addr.sin6_addr.s6_addr)) == TRUE) {
-           log_status("*BLK6: %2d %s %s C#%d P#%d\n", newsock,
-           hu->h->name, ntohs(addr.sin6_port),
-           ++crt_connect_count, port);
-           shutdown(newsock, 2);
-           closesocket(newsock);
-           return 0;
-           }
-         */
+        if (IN6_IS_ADDR_V4MAPPED(&addr.sin6_addr)) {
+            uint32_t v4;
+
+            memcpy(&v4, &addr.sin6_addr.s6_addr[12], sizeof(v4));
+            if (reg_site_is_blocked(ntohl(v4)) == TRUE) {
+                log_status("*BLK6: %2d %s %d C#%d P#%d\n", newsock,
+                           hu->h->name, ntohs(addr.sin6_port),
+                           ++crt_connect_count, port);
+                shutdown(newsock, 2);
+                closesocket(newsock);
+                return 0;
+            }
+        }
 #ifdef NEWHTTPD
         if (ctype != CT_HTTP) { /* hinoserm */
 #endif /* NEWHTTPD */
@@ -3112,8 +3165,10 @@ shutdownsock(struct descriptor_data *d)
     }
 #ifdef USE_SSL
     if (d->ssl_session) {
+        ERR_clear_error();
         if (SSL_shutdown(d->ssl_session) < 1)
             SSL_shutdown(d->ssl_session);
+        ERR_clear_error();      /* "shutdown while in init" must not linger */
         SSL_free(d->ssl_session);
     }
 #endif /* USE_SSL */
@@ -3159,6 +3214,8 @@ assign_descrnum(int s)
     }
 
     if (dnum == -1) {
+        /* Unreachable from a connection flood now that descriptors are
+         * capped at FD_SETSIZE (far below DESCR_MAX) in shovechars. */
         perror("assign_descrnum");
         panic("No numbers avail in descr_table.");
     }
@@ -3381,18 +3438,29 @@ make_text_block(const char *s, int len, int wclen)
     return p;
 }
 
-void
+bool
 queue_sideband_input(struct descriptor_data *d, const char *buf, int len)
 {
     struct text_block *p;
+    long queued = 0;
 
     if (!d || len <= 0)
-        return;
+        return false;
+    /* Typed lines are cut to MAX_COMMAND_LEN, but a sideband packet can
+     * be json_max_len (1MB) and grows up to 3x when re-serialised, and
+     * reading only pauses at 100 queued lines: a client that never
+     * logged in could hold hundreds of MB per connection. Bound the
+     * bytes waiting in one connection's input queue. */
+    for (p = d->input.head; p; p = p->nxt)
+        queued += p->nchars;
+    if (queued + len > MAX_QUEUED_INPUT_BYTES)
+        return false;
     p = make_text_block(buf, len, -2);
     p->sideband = 1;
     *d->input.tail = p;
     d->input.tail = &p->nxt;
     d->input.lines++;
+    return true;
 }
 
 void
@@ -3418,23 +3486,32 @@ add_to_queue(struct text_queue *q, const char *b, int len, int wclen)
 }
 
 int
-flush_queue(struct text_queue *q, int n)
+flush_queue(struct text_queue *q, int n, bool keep_head)
 {
     struct text_block *p;
+    struct text_block **at = &q->head;
     int really_flushed = 0;
+
+    /* With TLS, a write that would block must be retried with the same
+     * bytes. Freeing the head block in the middle of such a retry made
+     * the next SSL_write use a different buffer, which OpenSSL rejects,
+     * and the player was dropped. keep_head leaves the block being
+     * written alone and flushes after it. */
+    if (keep_head && q->head)
+        at = &q->head->nxt;
 
     n += strlen(flushed_message);
 
-    while (n > 0 && (p = q->head)) {
+    while (n > 0 && (p = *at)) {
         n -= p->nchars;
         really_flushed += p->nchars;
-        q->head = p->nxt;
+        *at = p->nxt;
         q->lines--;
         free_text_block(p);
     }
     p = make_text_block(flushed_message, strlen(flushed_message), -2);
-    p->nxt = q->head;
-    q->head = p;
+    p->nxt = *at;
+    *at = p;
     q->lines++;
     if (!p->nxt)
         q->tail = &p->nxt;
@@ -3454,7 +3531,11 @@ queue_write(struct descriptor_data *d, const char *b, int n)
     } else {
         space = tp_max_output - d->output_size - n;
         if (space < 0)
-            d->output_size -= flush_queue(&d->output, -space);
+#ifdef USE_SSL
+            d->output_size -= flush_queue(&d->output, -space, d->ssl_session != NULL);
+#else
+            d->output_size -= flush_queue(&d->output, -space, false);
+#endif
         add_to_queue(&d->output, b, n, -2);
         d->output_size += n;
     }
@@ -3722,6 +3803,7 @@ process_input(struct descriptor_data *d)
         return -1;
 #ifdef USE_SSL
     if (d->ssl_session) {
+        ERR_clear_error();      /* stale errors from other sessions */
         got = SSL_read(d->ssl_session, buf, sizeof buf);
         if (got <= 0) {
             /* SSL results are classified by SSL_get_error, not errno.
@@ -3854,7 +3936,9 @@ process_input(struct descriptor_data *d)
                     break;
                 case '\363':   /* Break */
                 case '\364':   /* Interrupt Processes */
-                    save_command(d, BREAK_COMMAND, strlen(BREAK_COMMAND) + 1, -2);
+                    /* save_command adds 1 for the NUL itself; the
+                     * extra +1 here read past the string literal */
+                    save_command(d, BREAK_COMMAND, strlen(BREAK_COMMAND), -2);
                     d->inIAC = 0;
                     break;
                 case '\365':   /* Abort output */
@@ -4479,26 +4563,83 @@ interact_warn(dbref player)
     }
 }
 
+/* Failed-login throttle. Three failures boot a connection, but nothing
+ * stopped a script from reconnecting and guessing again without end.
+ * Count failures per address and account name; past LOGIN_FAIL_MAX
+ * inside LOGIN_FAIL_WINDOW seconds, that address may not try that
+ * account again until the window has passed since its first failure.
+ * Keyed by address alone, one person behind a shared address (a
+ * reverse proxy with no trusted-proxy setting, NAT, a campus) could
+ * lock every account, wizards included, out for everyone there. -Maple */
+#define LOGIN_FAIL_MAX    10
+#define LOGIN_FAIL_WINDOW 600
+
+struct login_fail_rec {
+    int count;
+    time_t first;
+};
+
+static std::unordered_map<std::string, login_fail_rec> login_fails;
+
+static std::string
+login_fail_key(unsigned addr, const char *user)
+{
+    std::string key = std::to_string(addr) + "/";
+
+    for (const char *p = user; *p; p++)
+        key += (char) tolower((unsigned char) *p);
+    return key;
+}
+
+static bool
+login_throttled(const std::string &addr, time_t now)
+{
+    auto it = login_fails.find(addr);
+
+    if (it == login_fails.end())
+        return false;
+    if (now - it->second.first > LOGIN_FAIL_WINDOW) {
+        login_fails.erase(it);
+        return false;
+    }
+    return it->second.count >= LOGIN_FAIL_MAX;
+}
+
+static void
+login_record_fail(const std::string &addr, time_t now)
+{
+    /* keep the table from growing without bound under a wide attack */
+    if (login_fails.size() > 10000) {
+        for (auto it = login_fails.begin(); it != login_fails.end();) {
+            if (now - it->second.first > LOGIN_FAIL_WINDOW)
+                it = login_fails.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    login_fail_rec &r = login_fails[addr];
+
+    if (!r.count || now - r.first > LOGIN_FAIL_WINDOW) {
+        r.count = 0;
+        r.first = now;
+    }
+    r.count++;
+}
+
 void
 check_connect(struct descriptor_data *d, const char *msg)
 {
-    char command[80];
-    char user[BUFFER_LEN];
-    char password[80];
+    std::string command, user, password;
     const char *why;
     dbref player;
     time_t now;
-    int result, xref;
-    char msgargs[BUFFER_LEN];
-    char buf[BUFFER_LEN];
-    char *p = NULL;
+    int result;
 
     parse_connect(msg, command, user, password);
-    for (xref = 0; command[xref]; xref++)
-        command[xref] = DOWNCASE(command[xref]);
-    strcpy(msgargs, user);
-    strcat(msgargs, " ");
-    strcat(msgargs, password);
+    for (char &c : command)
+        c = (char) DOWNCASE((unsigned char) c);
+    std::string msgargs = user + " " + password;
 
     /* Logging needs to happen now for simplicity's sake, but we should not log
        if the string would get parsed by the connect handler. Note that the
@@ -4510,28 +4651,34 @@ check_connect(struct descriptor_data *d, const char *msg)
        as it makes hashing your player passwords pointless. -brevantes */
 
 #ifndef DEBUGLOGINS
-    if (tp_log_connects && !(((string_prefix("connect", command) && !string_prefix("c", command))
+    if (tp_log_connects && !(((string_prefix("connect", command.c_str()) && !string_prefix("c", command.c_str()))
                               || !string_compare(command, "ch"))
         ))
 #endif
         log2filetime(CONNECT_LOG, "%2d: %s\r\n", d->descriptor, msg);
 
     if (d->interactive == 2) {
-        p = buf;
-        while (*msg && (isprint(*msg)))
-            *p++ = *msg++;
-        *p = '\0';
-        handle_read_event(d->descriptor, NOTHING, buf, NULL, 0, 0);
+        std::string line;
+
+        while (*msg && isprint((unsigned char) *msg))
+            line += *msg++;
+        handle_read_event(d->descriptor, NOTHING, line.c_str(), NULL, 0, 0);
         return;
     }
 
-    if ((string_prefix("connect", command) && !string_prefix("c", command))
+    if ((string_prefix("connect", command.c_str()) && !string_prefix("c", command.c_str()))
         || !string_compare(command, "ch")) {
-        player = connect_player(user, password);
+        if (login_throttled(login_fail_key(d->hu->h->a, user.c_str()), current_systime)) {
+            queue_ansi(d, "Too many failed logins from your address. Please try again later.\r\n");
+            d->booted = 1;
+            return;
+        }
+        player = connect_player(user.c_str(), password.c_str());
         if (player == NOTHING) {
+            login_record_fail(login_fail_key(d->hu->h->a, user.c_str()), current_systime);
             d->fails++;
             queue_ansi(d, connect_fail);
-            player = lookup_player(user);
+            player = lookup_player(user.c_str());
             if (player > 0) {
                 now = current_systime;
                 result = get_property_value(player, "@/Failed/Count") + 1;
@@ -4543,8 +4690,8 @@ check_connect(struct descriptor_data *d, const char *msg)
                 d->booted = 1;
             if (tp_log_connects)
                 log2filetime(CONNECT_LOG,
-                             "FAIL: %2d %s pw '%s' %s(%s) %s P#%d\n", d->descriptor, user, "<hidden>", d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
-            show_status("FAIL: %2d %s pw '%s' %s(%s) %s P#%d\n", d->descriptor, user, "<hidden>", d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
+                             "FAIL: %2d %s pw '%s' %s(%s) %s P#%d\n", d->descriptor, user.c_str(), "<hidden>", d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
+            show_status("FAIL: %2d %s pw '%s' %s(%s) %s P#%d\n", d->descriptor, user.c_str(), "<hidden>", d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
 
         } else if ((why = reg_user_is_suspended(player))) {
             queue_ansi(d, "\r\n");
@@ -4560,10 +4707,14 @@ check_connect(struct descriptor_data *d, const char *msg)
             show_status("*LOK: %2d %s %s(%s) %s %s P#%d\n", d->descriptor, unparse_object(player, player), d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), why, d->cport);
             d->booted = 1;
         } else if (reg_user_is_barred(d->hu->h->a, player) == TRUE) {
-            char buf[1024];
+            /* sized to the message: tp_reg_email is a tunable of any
+             * length, and a fixed buffer here overflowed on a long one */
+            int n = snprintf(nullptr, 0, CFG_REG_MSG2, tp_reg_email);
+            std::string m(n > 0 ? n : 0, '\0');
 
-            sprintf(buf, CFG_REG_MSG2, tp_reg_email);
-            queue_ansi(d, buf);
+            if (n > 0)
+                snprintf(m.data(), n + 1, CFG_REG_MSG2, tp_reg_email);
+            queue_ansi(d, m.c_str());
             if (tp_log_connects)
                 log2filetime(CONNECT_LOG, "*BAN: %2d %s %s(%s) %s P#%d\n",
                              d->descriptor, unparse_object(player, player), d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
@@ -4587,8 +4738,8 @@ check_connect(struct descriptor_data *d, const char *msg)
                 d->fails++;
                 if (tp_log_connects)
                     log2filetime(CONNECT_LOG,
-                                 "FAIL[CH]: %2d %s pw '%s' %s(%s) %s P#%d\n", d->descriptor, user, "<hidden>", d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
-                show_status("FAIL[CH]: %2d %s pw '%s' %s(%s) %s P#%d\n", d->descriptor, user, "<hidden>", d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
+                                 "FAIL[CH]: %2d %s pw '%s' %s(%s) %s P#%d\n", d->descriptor, user.c_str(), "<hidden>", d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
+                show_status("FAIL[CH]: %2d %s pw '%s' %s(%s) %s P#%d\n", d->descriptor, user.c_str(), "<hidden>", d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->cport);
             } else {
                 if (tp_log_connects)
                     log2filetime(CONNECT_LOG, "CONN: %2d %s %s(%s) %s P#%d\n",
@@ -4629,8 +4780,8 @@ check_connect(struct descriptor_data *d, const char *msg)
                 announce_connect(d->descriptor, player);
             }
         }
-    } else if (prop_command(d->descriptor, (dbref) NOTHING, command, msgargs, "@logincommand", 1)) { /* Check for replaced login commands */
-    } else if (string_prefix("help", command)) { /* Connection Help */
+    } else if (prop_command(d->descriptor, (dbref) NOTHING, command.c_str(), msgargs.c_str(), "@logincommand", 1)) { /* Check for replaced login commands */
+    } else if (string_prefix("help", command.c_str())) { /* Connection Help */
         if (tp_log_connects)
             log2filetime(CONNECT_LOG, "HELP: %2d %s(%s) %s %d cmds P#%d\n", d->descriptor, d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->commands, d->cport);
         show_status("HELP: %2d %s(%s) %s %d cmds P#%d\n", d->descriptor, d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), d->commands, d->cport);
@@ -4638,33 +4789,35 @@ check_connect(struct descriptor_data *d, const char *msg)
     } else {
         if (tp_log_connects)
             log2filetime(CONNECT_LOG,
-                         "TYPO: %2d %s(%s) %s '%s' %d cmds P#%d\n", d->descriptor, d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), command, d->commands, d->cport);
-        show_status("TYPO: %2d %s(%s) %s '%s' %d cmds P#%d\n", d->descriptor, d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), command, d->commands, d->cport);
+                         "TYPO: %2d %s(%s) %s '%s' %d cmds P#%d\n", d->descriptor, d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), command.c_str(), d->commands, d->cport);
+        show_status("TYPO: %2d %s(%s) %s '%s' %d cmds P#%d\n", d->descriptor, d->hu->h->name, d->hu->u->user, host_as_hex(d->hu->h->a), command.c_str(), d->commands, d->cport);
         welcome_user(d);
     }
 }
 
-void
-parse_connect(const char *msg, char *command, char *user, char *pass)
+static void
+parse_connect(const char *msg, std::string &command, std::string &user, std::string &pass)
 {
     int cnt = 0;
-    char *p = NULL;
     const char *start = NULL;
     int bInQuotes = 0;
     int lastSpace = -1;
 
+    /* The outputs are std::strings, so only the input walk below needs
+     * bounds; the 80-character caps on the command and password are
+     * kept as the visible truncation they always were. */
+    command.clear();
+    user.clear();
+    pass.clear();
     while (*msg && isascii(*msg) && isspace(*msg)) /* space */
         msg++;
-    p = command;
     cnt = 0;
     while (*msg && isascii(*msg) && !isspace(*msg) && (++cnt < 80))
-        *p++ = *msg++;
-    *p = '\0';
+        command += *msg++;
     cnt = 0;
     while (*msg && isascii(*msg) && isspace(*msg)) /* space */
         msg++;
     if (tp_spaces_in_playernames) {
-        p = user;
         cnt = 0;
         /* Determine if this is a quoted name */
         if (*msg && ++cnt < 80 && (*msg == '\'' || *msg == '\"')) {
@@ -4673,9 +4826,9 @@ parse_connect(const char *msg, char *command, char *user, char *pass)
         }
         if (bInQuotes) {
             while (*msg && isascii(*msg) && ++cnt < BUFFER_LEN && !(*msg == '\'' || *msg == '\"'))
-                *p++ = *msg++;
-            msg++;              /* Move past the ending quote */
-            *p = '\0';
+                user += *msg++;
+            if (*msg)           /* an unterminated quote stops at the NUL: */
+                msg++;          /* don't step past it into stale bytes */
         } else {
             /* Unquoted name, just treat as normal */
             /* Unquoted name, find the last space in the input
@@ -4701,28 +4854,22 @@ parse_connect(const char *msg, char *command, char *user, char *pass)
             cnt = 0;
             /* copying over name */
             while (*msg && isascii(*msg) && cnt < lastSpace) {
-                *p = *msg;
+                user += *msg;
                 ++msg;
-                ++p;
                 ++cnt;
             }
-            *p = '\0';
         }
     } else {
-        p = user;
         cnt = 0;
         while (*msg && isascii(*msg) && !isspace(*msg)
                && (++cnt < BUFFER_LEN))
-            *p++ = *msg++;
-        *p = '\0';
+            user += *msg++;
     }
     while (*msg && isascii(*msg) && isspace(*msg)) /* space */
         msg++;
-    p = pass;
     cnt = 0;
     while (*msg && isascii(*msg) /* && !isspace(*msg) */ &&(++cnt < 80))
-        *p++ = *msg++;
-    *p = '\0';
+        pass += *msg++;
 }
 
 int

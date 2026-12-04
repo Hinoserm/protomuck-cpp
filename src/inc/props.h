@@ -109,6 +109,9 @@ typedef struct plist *PropPtr;
 #define Prop_SeeOnly(name) Prop_Check(name, PROP_SEEONLY)
 #define Prop_Hidden(name) Prop_Check(name, PROP_HIDDEN)
 
+/* deepest property directory nesting set_property will create */
+#define MAX_PROPDIR_DEPTH 128
+
 /* Routines as they need to be:
 
      PropPtr locate_prop(PropPtr list, char *name)
@@ -170,7 +173,8 @@ extern PropPtr first_prop(dbref player, const char *dir, PropPtr *list,
 extern PropPtr first_prop_nofetch(dbref player, const char *dir, PropPtr *list,
                                   char *name);
 extern PropPtr next_prop(PropPtr list, PropPtr prop, char *name);
-extern char *next_prop_name(dbref player, char *outbuf, char *name);
+extern bool next_prop_name(dbref player, std::string &out, const char *name);
+extern char *next_prop_name(dbref player, char *outbuf, const char *name, size_t outlen = BUFFER_LEN);
 extern int is_propdir(dbref player, const char *dir);
 extern const char *envpropstr(dbref *where, const char *propname);
 extern PropPtr envprop(dbref *where, const char *propname, int typ);
@@ -208,7 +212,7 @@ extern void db_dump_props(FILE * f, struct object *o);
 extern void db_putprop(FILE * f, const char *dir, PropPtr p);
 extern void db_dump_props_rec(struct object *o, FILE * f, const char *dir, PropPtr p);
 extern void db_getprops(FILE * f, dbref obj);
-extern char *displayprop(dbref player, dbref obj, const char *name, char *buf);
+extern std::string displayprop(dbref player, dbref obj, const char *name);
 extern int size_properties(dbref player, int load);
 extern void untouchprops_incremental(int limit);
 extern int Prop_SysPerms(dbref obj, const char *type);

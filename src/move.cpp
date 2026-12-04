@@ -119,9 +119,18 @@ maybe_dropto(int descr, dbref loc, dbref dropto)
     send_contents(descr, loc, dropto);
 }
 
-int
-parent_loop_check(dbref source, dbref dest)
+/* For a thing this follows both its home and its location, so a chain
+ * of n things each inside and homed to the next cost 2^n calls: about
+ * 35 things froze the server on one @tel. Count visits per top-level
+ * check; past the budget, report a loop, which refuses the move. */
+#define PARENT_LOOP_MAX_VISITS 100000
+static long parent_loop_visits = 0;
+
+static int
+parent_loop_check_rec(dbref source, dbref dest)
 {
+    if (++parent_loop_visits > PARENT_LOOP_MAX_VISITS)
+        return 1;
     if (source == dest)
         return 1;               /* That's an easy one! */
     if (dest == NOTHING)
@@ -130,9 +139,16 @@ parent_loop_check(dbref source, dbref dest)
         return 0;
     if (dest == NIL)
         return 0;
-    if (Typeof(dest) == TYPE_THING && parent_loop_check(source, DBFETCH(dest)->sp.thing.home))
+    if (Typeof(dest) == TYPE_THING && parent_loop_check_rec(source, DBFETCH(dest)->sp.thing.home))
         return 1;
-    return parent_loop_check(source, DBFETCH(dest)->location);
+    return parent_loop_check_rec(source, DBFETCH(dest)->location);
+}
+
+int
+parent_loop_check(dbref source, dbref dest)
+{
+    parent_loop_visits = 0;
+    return parent_loop_check_rec(source, dest);
 }
 
 static int donelook = 0;
@@ -225,8 +241,13 @@ enter_room(int descr, dbref player, dbref loc, dbref exit)
 
     if (tp_penny_rate != 0) {
         /* check for pennies */
-        if (!controls(player, loc)
-            && DBFETCH(player)->sp.player.pennies <= tp_max_pennies && RANDOM() % tp_penny_rate == 0) {
+        /* The cap was checked against the mover's own record, but the
+         * penny goes to its owner. For a thing that record is its value
+         * (usually 0), so a builder could @tel a box into its own room
+         * over and over for unlimited pennies. Check the owner, stop at
+         * max_pennies, and only count real moves. */
+        if (loc != old && !controls(player, loc)
+            && DBFETCH(OWNER(player))->sp.player.pennies < tp_max_pennies && RANDOM() % tp_penny_rate == 0) {
             anotify_fmt(player, CINFO "You found a %s!", tp_penny);
             DBFETCH(OWNER(player))->sp.player.pennies++;
             DBDIRTY(OWNER(player));
@@ -917,8 +938,11 @@ recycle(int descr, dbref player, dbref thing)
         case TYPE_EXIT:
             if (!Mage(OWNER(thing)))
                 DBFETCH(OWNER(thing))->sp.player.pennies += tp_exit_cost;
+            /* An @action autolinked to NIL was never charged link_cost,
+             * so refunding it on @recycle paid out money each cycle. */
             if (!Mage(OWNER(thing)))
-                if (DBFETCH(thing)->sp.exit.ndest != 0)
+                if (DBFETCH(thing)->sp.exit.ndest != 0
+                    && !(DBFETCH(thing)->sp.exit.ndest == 1 && DBFETCH(thing)->sp.exit.dest[0] == NIL))
                     DBFETCH(OWNER(thing))->sp.player.pennies += tp_link_cost;
             DBDIRTY(OWNER(thing));
             break;
@@ -970,8 +994,12 @@ recycle(int descr, dbref player, dbref thing)
                         (DBFETCH(rest)->sp.exit.dest)[j++] = (DBFETCH(rest)->sp.exit.dest)[i];
                 }
                 if (j < DBFETCH(rest)->sp.exit.ndest) {
-                    DBFETCH(OWNER(rest))->sp.player.pennies += tp_link_cost;
-                    DBDIRTY(OWNER(rest));
+                    /* linking is charged once, not per destination:
+                     * refund only when the exit loses its last one */
+                    if (j == 0) {
+                        DBFETCH(OWNER(rest))->sp.player.pennies += tp_link_cost;
+                        DBDIRTY(OWNER(rest));
+                    }
                     DBFETCH(rest)->sp.exit.ndest = j;
                     DBDIRTY(rest);
                 }

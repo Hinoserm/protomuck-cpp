@@ -8,6 +8,7 @@
 #ifdef SQL_SUPPORT
 #include <mysql/mysql.h>
 #include <mysql/mysql_version.h>
+#include <deque>
 #include "db.h"
 #include "tune.h"
 #include "props.h"
@@ -182,6 +183,19 @@ std::thread *mysql_thread3 = NULL;
 std::mutex mysql_cv_m;
 std::condition_variable mysql_cv;
 
+/* Finished queries waiting for the main thread. A worker used to call
+ * muf_event_add on the program's frame itself, changing refcounts and
+ * the event list while the main thread could be running that frame
+ * without its mutex. Workers now only queue the result here (under
+ * mysql_qlist_mutex); mysql_deliver_results(), on the main thread,
+ * turns them into MYSQL.<id> events. */
+struct mysql_done {
+    struct frame *fr;
+    int id;
+    struct inst result;
+};
+static std::deque<mysql_done> mysql_done_q;
+
 void
 mysql_thread_func(int tid)
 {
@@ -272,13 +286,10 @@ mysql_thread_func(int tid)
                 mysql_qlist_mutex.lock();
                 if (q->fr && !q->fr->pid) {
                     fprintf(stderr, "MYSQL_THREAD Invalid PID!\n");
-                } else if (q->fr) {
-                    std::scoped_lock lock{q->fr->mutex};
-                    char buf[500];
-
-                    sprintf(buf, "MYSQL.%i", q->id);
-                    muf_event_add(q->fr, buf, &temp1, 0);
                     CLEAR(&temp1);
+                } else if (q->fr) {
+                    /* ownership of temp1 moves to the queue */
+                    mysql_done_q.push_back(mysql_done{q->fr, q->id, temp1});
                 } else
                     CLEAR(&temp1);
                 mysql_qlist_mutex.unlock();
@@ -309,6 +320,31 @@ mysql_unregister_frame(struct frame *fr)
         if (q->fr == fr)
             q->fr = NULL; //We don't want to delete the queued query -- just make the frame invalid so a response isn't sent.
         q = q->next;
+    }
+    /* finished but not yet delivered: don't deliver to a dead frame */
+    for (auto &r : mysql_done_q)
+        if (r.fr == fr)
+            r.fr = NULL;
+}
+
+/* Main thread only: deliver finished queries as MUF events. */
+void
+mysql_deliver_results(void)
+{
+    std::deque<mysql_done> batch;
+
+    {
+        std::scoped_lock lock{mysql_qlist_mutex};
+        batch.swap(mysql_done_q);
+    }
+    for (auto &r : batch) {
+        if (r.fr) {
+            char buf[64];
+
+            snprintf(buf, sizeof(buf), "MYSQL.%i", r.id);
+            muf_event_add(r.fr, buf, &r.result, 0);
+        }
+        CLEAR(&r.result);
     }
 }
 

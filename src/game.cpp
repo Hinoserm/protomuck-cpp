@@ -162,8 +162,8 @@ cancel_delayed_shutdown(dbref player)
         notify(player, SYSYELLOW "Countdown aborted. Use \"@restrict off\" to enable logins.");
 
         /* Restore default shutdown messages. */
-        strcpy(restart_message, "\r\nServer restarting, be back in a few!\r\n");
-        strcpy(shutdown_message, "\r\nServer shutting down, be back in a few!\r\n");
+        restart_message = "\r\nServer restarting, be back in a few!\r\n";
+        shutdown_message = "\r\nServer shutting down, be back in a few!\r\n";
         return;
     } else {
         notify(player, SYSYELLOW "No shutdown in progress.");
@@ -201,9 +201,9 @@ do_shutdown(dbref player, const char *muckname, const char *msg)
         }
         restart_flag = 0;
         if (!nodelay && *msg != '\0') {
-            strcat(shutdown_message, SYSWHITE MARK SYSNORMAL);
-            strcat(shutdown_message, msg);
-            strcat(shutdown_message, "\r\n");
+            shutdown_message += SYSWHITE MARK SYSNORMAL;
+            shutdown_message += msg;
+            shutdown_message += "\r\n";
         }
     } else {
         anotify_fmt(player, CFAIL "%s", tp_noperm_mesg);
@@ -241,9 +241,9 @@ do_restart(dbref player, const char *muckname, const char *msg)
             shutdown_flag = 1;
         }
         if (!nodelay && *msg != '\0') {
-            strcat(restart_message, SYSWHITE MARK SYSNORMAL);
-            strcat(restart_message, msg);
-            strcat(restart_message, "\r\n");
+            restart_message += SYSWHITE MARK SYSNORMAL;
+            restart_message += msg;
+            restart_message += "\r\n";
         }
         restart_flag = 1;
     } else {
@@ -773,6 +773,11 @@ process_command(int descr, dbref player, char *command, int len, int wclen)
         fprintf(stderr, "PANIC: Null command passed to process_command.\n");
         abort();
     }
+
+    if (strlen(command) >= MAX_COMMAND_LEN)
+        command[MAX_COMMAND_LEN - 1] = '\0';
+    if (len < 0 || len >= MAX_COMMAND_LEN)
+        len = (int) strlen(command);
 
     if (force_level >= 32) {
         anotify_fmt(player, CFAIL "I'm sorry, %s, I'm afraid I cannot do that.  Maximum force recursion depth exceeded.", NAME(player));

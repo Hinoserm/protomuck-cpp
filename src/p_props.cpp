@@ -299,6 +299,8 @@ prim_remove_prop(PRIM_PROTOTYPE)
         abort_interp(DBRO_MESG);
 
     CHECKREMOTE(oper[1].data.objref);
+    if ((mlev < LM2) && (!permissions(mlev, ProgUID, oper[1].data.objref)))
+        abort_interp(tp_noperm_mesg);
     strncpy(buf, DoNullInd(oper[0].data.string), BUFFER_LEN);
     buf[BUFFER_LEN - 1] = '\0';
     {
@@ -1271,6 +1273,10 @@ prim_reflist_add(PRIM_PROTOTYPE)
     if (!prop_write_perms(ProgUID, oper[2].data.objref, oper[1].data.string->data.c_str(), mlev))
         abort_interp("Permission denied.");
     CHECKREMOTE(oper[2].data.objref);
+    if (tp_db_readonly)
+        abort_interp(DBRO_MESG);
+    if ((mlev < LM2) && (!permissions(mlev, ProgUID, oper[2].data.objref)))
+        abort_interp(tp_noperm_mesg);
 
     reflist_add(oper[2].data.objref, oper[1].data.string->data.c_str(), oper[0].data.objref);
 }
@@ -1289,6 +1295,10 @@ prim_reflist_del(PRIM_PROTOTYPE)
     if (!prop_write_perms(ProgUID, oper[2].data.objref, oper[1].data.string->data.c_str(), mlev))
         abort_interp("Permission denied.");
     CHECKREMOTE(oper[2].data.objref);
+    if (tp_db_readonly)
+        abort_interp(DBRO_MESG);
+    if ((mlev < LM2) && (!permissions(mlev, ProgUID, oper[2].data.objref)))
+        abort_interp(tp_noperm_mesg);
 
     reflist_del(oper[2].data.objref, oper[1].data.string->data.c_str(), oper[0].data.objref);
 }

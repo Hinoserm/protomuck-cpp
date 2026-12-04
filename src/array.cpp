@@ -48,9 +48,27 @@ static int array_tree_compare(array_iter *a, array_iter *b, int case_sens, int o
 ** If the value is the difference, the comparison result is based on the value.
 ** Comparison of keys and values is done by array_tree_compare().
 */
+
+/* Comparing nested arrays recurses into every element. A program can
+ * make an array whose elements all point at one shared sub-array, so
+ * 60 levels of two shared children meant 2^60 comparisons inside one
+ * prim call, which the instruction limit never sees. Count element
+ * comparisons per outermost compare. Past the budget, fall back to
+ * ordering the two arrays by address. Only such pathological inputs
+ * reach the fallback. -Maple */
+#define ARRAY_CMP_WORK_MAX 2000000L
+static long array_cmp_work = 0;
+static int array_cmp_nesting = 0;
+
+struct array_cmp_guard {
+    array_cmp_guard() { if (!array_cmp_nesting++) array_cmp_work = 0; }
+    ~array_cmp_guard() { --array_cmp_nesting; }
+};
+
 static int
 array_tree_compare_arrays(array_iter *a, array_iter *b, int case_sens, int objname, bool natural)
 {
+    array_cmp_guard cmp_guard;
     int more1, more2, res;
     array_iter idx1;
     array_iter idx2;
@@ -71,6 +89,8 @@ array_tree_compare_arrays(array_iter *a, array_iter *b, int case_sens, int objna
     more1 = array_first(a->data.array, &idx1);
     more2 = array_first(b->data.array, &idx2);
     for (;;) {
+        if (more1 && more2 && ++array_cmp_work > ARRAY_CMP_WORK_MAX)
+            return (a->data.array < b->data.array) ? -1 : 1;
         if (more1 && more2) {
             val1 = array_getitem(a->data.array, &idx1);
             val2 = array_getitem(b->data.array, &idx2);
@@ -1310,6 +1330,12 @@ array_getrange(stk_array *arr, array_iter *start, array_iter *end)
 }
 
 
+/* Inserting an array into itself doubles it, so about 30 calls asked
+ * for gigabytes and the uncaught bad_alloc killed the server; the int
+ * item count also overflows near 2^30. No single array may grow past
+ * this many items through a bulk insert or set. -Maple */
+#define MAX_ARRAY_ITEMS 1000000
+
 int
 array_setrange(stk_array **harr, array_iter *start, stk_array *inarr)
 {
@@ -1323,6 +1349,8 @@ array_setrange(stk_array **harr, array_iter *start, stk_array *inarr)
     if (!inarr || !inarr->items) {
         return arr->items;
     }
+    if ((long) arr->items + (long) inarr->items > MAX_ARRAY_ITEMS)
+        return -1;
     switch (arr->type) {
         case ARRAY_PACKED:{
             if (!start) {
@@ -1384,6 +1412,8 @@ array_insertrange(stk_array **harr, array_iter *start, stk_array *inarr)
     if (!inarr || !inarr->items) {
         return arr->items;
     }
+    if ((long) arr->items + (long) inarr->items > MAX_ARRAY_ITEMS)
+        return -1;
     switch (arr->type) {
         case ARRAY_PACKED:{
             if (!start) {
@@ -1501,6 +1531,8 @@ array_delrange(stk_array **harr, array_iter *start, array_iter *end)
             }
             start->data.number = sidx;
             end->data.number = eidx;
+            for (int k = sidx; k <= eidx; k++)
+                CLEAR(&arr->data.packed[k]);
             copyinst(end, &idx);
             copyinst(start, &didx);
             idx.data.number += 1;
@@ -1886,6 +1918,10 @@ array_compare(stk_array *arr1, stk_array *arr2)
     struct inst *val2;
     int res1, res2, result;
     struct inst temp1, temp2;
+    array_cmp_guard cmp_guard;
+
+    if (arr1 == arr2)
+        return 0;
 
     res1 = array_first(arr1, &temp1);
     res2 = array_first(arr2, &temp2);
@@ -1900,6 +1936,11 @@ array_compare(stk_array *arr1, stk_array *arr2)
         result = 1;
     } else {
         do {
+            if (++array_cmp_work > ARRAY_CMP_WORK_MAX) {
+                CLEAR(&temp1);
+                CLEAR(&temp2);
+                return (arr1 < arr2) ? -1 : 1;
+            }
             result = array_idxcmp(&temp1, &temp2);
             if (result) {
                 CLEAR(&temp1);

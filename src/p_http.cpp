@@ -19,6 +19,19 @@ extern char *set_directory(char *filename);
 extern int valid_name(char *filename);
 extern char *parse_token(char *filename);
 #endif
+/* The BODY_* prims take any descriptor number, so without this an M2
+ * program could read (and move the cursor of) another visitor's POST
+ * body, such as a login form. Only the HTMuf program handling that
+ * request, or a W1+ program (the level HTTPDATA already needs), may. */
+static bool
+may_read_body(struct frame *fr, struct descriptor_data *d, int mlev)
+{
+    /* Frames come from a pool, so a finished handler's pointer can
+     * equal a later program's frame; the pid tells them apart. */
+    return mlev >= LMAGE
+        || (d->http && d->http->fr == fr && fr->pid && fr->pid == d->http->fr_pid);
+}
+
 void
 prim_descr_safeboot(PRIM_PROTOTYPE)
 {
@@ -44,11 +57,13 @@ prim_body_getchar(PRIM_PROTOTYPE)
         abort_interp("Descriptor integer expected. (1)");
     if (!(d = descrdata_by_descr(oper[1].data.number)))
         abort_interp("Invalid descriptor.");
-    if (d->type != CT_HTTP)
+    if (d->type != CT_HTTP || !d->http)
         abort_interp("Non-HTTP connection.");
+    if (!may_read_body(fr, d, mlev))
+        abort_interp(tp_noperm_mesg);
     if (!d->http->body.data || d->http->body.len < 1) {
         result = -2;
-    } else if (oper[0].data.number < 0 || oper[0].data.number > d->http->body.len) {
+    } else if (oper[0].data.number < 0 || oper[0].data.number >= d->http->body.len) {
         result = -1;
     } else {
         result = d->http->body.data[oper[0].data.number];
@@ -67,13 +82,15 @@ prim_body_nextchar(PRIM_PROTOTYPE)
         abort_interp("Descriptor integer expected. (1)");
     if (!(d = descrdata_by_descr(oper[0].data.number)))
         abort_interp("Invalid descriptor.");
-    if (d->type != CT_HTTP)
+    if (d->type != CT_HTTP || !d->http)
         abort_interp("Non-HTTP connection.");
+    if (!may_read_body(fr, d, mlev))
+        abort_interp(tp_noperm_mesg);
     if (!d->http->body.data || d->http->body.len < 1) {
         result = -2;
     } else {
         tmp = d->http->body.curr;
-        if (tmp < 0 || tmp > d->http->body.len) {
+        if (tmp < 0 || tmp >= d->http->body.len) {
             result = -1;
         } else {
             result = d->http->body.data[tmp];
@@ -94,13 +111,15 @@ prim_body_prevchar(PRIM_PROTOTYPE)
         abort_interp("Descriptor integer expected. (1)");
     if (!(d = descrdata_by_descr(oper[0].data.number)))
         abort_interp("Invalid descriptor.");
-    if (d->type != CT_HTTP)
+    if (d->type != CT_HTTP || !d->http)
         abort_interp("Non-HTTP connection.");
+    if (!may_read_body(fr, d, mlev))
+        abort_interp(tp_noperm_mesg);
     if (!d->http->body.data || d->http->body.len < 1) {
         result = -2;
     } else {
         tmp = d->http->body.curr - 1;
-        if (tmp < 0 || tmp > d->http->body.len) {
+        if (tmp < 0 || tmp >= d->http->body.len) {
             result = -1;
         } else {
             result = d->http->body.data[tmp];

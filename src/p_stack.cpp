@@ -256,7 +256,11 @@ prim_put(PRIM_PROTOTYPE)
 
     if (oper[0].type != PROG_INTEGER || oper[0].data.number <= 0)
         abort_interp("Operand not a positive integer");
-    tmp = oper[0].data.number;
+    /* check the 64-bit value before narrowing: 2^32-5 passed the
+     * positive check, became -5 in the int, and wrote above the stack */
+    if (oper[0].data.number > STACK_SIZE)
+        abort_interp("Stack underflow.");
+    tmp = (int) oper[0].data.number;
     CHECKOP(tmp);
     CLEAR(&arg[*top - tmp]);
     copyinst(&oper[1], &arg[*top - tmp]);
@@ -458,7 +462,11 @@ prim_rotate(PRIM_PROTOTYPE)
 
     if (oper[0].type != PROG_INTEGER)
         abort_interp("Invalid argument type");
-    tmp = oper[0].data.number;  /* Depth on stack */
+    /* the loop below compares against the 64-bit value, so a count
+     * that narrows to a small int shifted memory without end */
+    if (oper[0].data.number > STACK_SIZE || oper[0].data.number < -STACK_SIZE)
+        abort_interp("Stack underflow.");
+    tmp = (int) oper[0].data.number;  /* Depth on stack */
     CHECKOP(abs(tmp));
     if (tmp > 0) {
         temp2 = arg[*top - tmp];
@@ -666,6 +674,12 @@ prim_checkargs(PRIM_PROTOTYPE)
             result = arg[stackpos].data.number;
             if (result < 0)
                 ABORT_CHECKARGS("Range counter should be non-negative");
+            /* a counter from the stack drove the loop, so 2^31 per
+             * range (times a repeat multiplier) froze the server for
+             * hours inside one prim; no real range is longer than the
+             * stack itself */
+            if (result > STACK_SIZE)
+                ABORT_CHECKARGS("Range counter larger than the stack");
             rngstkpos[rngstktop] = currpos - 1;
             rngstkcnt[rngstktop] = result;
             rngstktyp[rngstktop] = itsarange;

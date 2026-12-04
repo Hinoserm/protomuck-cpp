@@ -135,6 +135,7 @@ class http {
             int curr;                      /* Current char. Used by prims.     */
         } body;                            /* Body struct.                     */
         struct frame *fr;                  /* HTMuf active program frame.      */
+        int fr_pid = 0;                    /* fr->pid when fr was set: frames are pooled and reused */
                                            /************************************/
         bool websocket = false;
         struct ws_queue* ws_q;        /* Websocket output queue           */

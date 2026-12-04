@@ -118,19 +118,15 @@ exec_or_notify_2(int descr, dbref player, dbref thing, const char *message, cons
 int
 count_details(dbref player, dbref what, const char *propname)
 {
-    const char *pname;
-    char exbuf[BUFFER_LEN];
-    char buf[BUFFER_LEN];
-    int count;
+    std::string path = propname;
+    int count = 0;
 
+    if (is_propdir(what, path.c_str())) {
+        std::string next;
 
-    count = 0;
-
-    strcpy(buf, propname);
-    if (is_propdir(what, buf)) {
-        strcat(buf, "/");
-        while ((pname = next_prop_name(what, exbuf, buf))) {
-            strcpy(buf, pname);
+        path += '/';
+        while (next_prop_name(what, next, path.c_str())) {
+            path = next;
             count++;
         }
     }
@@ -141,30 +137,25 @@ count_details(dbref player, dbref what, const char *propname)
 void
 look_details(dbref player, dbref what, const char *propname)
 {
-    const char *pname;
-    char *tmpchr;
-    char buf[BUFFER_LEN], buf2[BUFFER_LEN];
-    char exbuf[BUFFER_LEN];
+    std::string path = propname;
 
-    strcpy(buf, propname);
-    if (is_propdir(what, buf)) {
-        strcat(buf, "/");
-        while ((pname = next_prop_name(what, exbuf, buf))) {
-            strcpy(buf, pname);
-            strcpy(buf2, SYSPURPLE);
-            strcat(buf2, pname + strlen("_obj/"));
-            tmpchr = buf2 + strlen(SYSPURPLE);
-            while ((*tmpchr) != '\0') {
-                if ((*tmpchr) == ';')
-                    (*tmpchr) = '\0';
-                else
-                    tmpchr++;
-            }
+    if (is_propdir(what, path.c_str())) {
+        std::string next;
 
+        path += '/';
+        while (next_prop_name(what, next, path.c_str())) {
+            std::string detail, line;
+            size_t semi;
+
+            path = next;
+            detail = path.substr(std::min(path.size(), strlen("_obj/")));
+            if ((semi = detail.find(';')) != std::string::npos)
+                detail.erase(semi);
+            line = SYSPURPLE + detail;
             if (controls(player, what))
-                strcat(buf2, CINFO "(detail)");
+                line += CINFO "(detail)";
 
-            anotify_nolisten(player, buf2, 1);
+            anotify_nolisten(player, line.c_str(), 1);
         }
     }
 }
@@ -635,11 +626,12 @@ listprops_wildcard(dbref player, dbref thing, const char *dir, const char *wild)
      * exhausted an ordinary 8MB stack and killed the server. Any
      * player can create such a path with setprop, and any examine of
      * it crashes the game for everyone. Heap frames cost a pointer
-     * each, so depth is bounded by the path length instead. */
+     * each, so depth is bounded by the path length instead. (The
+     * displayed line is a std::string returned by displayprop.) */
     std::vector<char> propnamev(BUFFER_LEN), wldv(BUFFER_LEN);
-    std::vector<char> bufv(BUFFER_LEN), buf2v(BUFFER_LEN);
+    std::vector<char> bufv(BUFFER_LEN);
     char *propname = propnamev.data(), *wld = wldv.data();
-    char *buf = bufv.data(), *buf2 = buf2v.data();
+    char *buf = bufv.data();
     PropPtr propadr, pptr;
     char *ptr, *wldcrd = wld;
     int i, cnt = 0;
@@ -670,8 +662,7 @@ listprops_wildcard(dbref player, dbref thing, const char *dir, const char *wild)
                 || WizHidden(OWNER(player))) {
                 if (!*ptr || recurse) {
                     cnt++;
-                    displayprop(player, thing, buf, buf2);
-                    anotify_nolisten(player, buf2, 1);
+                    anotify_nolisten(player, displayprop(player, thing, buf).c_str(), 1);
                 }
                 if (recurse)
                     ptr = (char *) "**";
@@ -709,8 +700,7 @@ size_object(dbref i, int load)
 void
 do_examine(int descr, dbref player, const char *name, const char *dir)
 {
-    char buf2[BUFFER_LEN];
-    char buf[BUFFER_LEN];
+    char buf2[BUFFER_LEN];      /* format_time */
     struct match_data md;
     dbref thing;
     int i, cnt;
@@ -760,33 +750,48 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
     if (*dir) {
         /* show him the properties */
         cnt = listprops_wildcard(player, thing, "", dir);
-        sprintf(buf, CINFO "%d propert%s listed.", cnt, (cnt == 1 ? "y" : "ies"));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (CINFO + std::to_string(cnt) + (cnt == 1 ? " property listed." : " properties listed.")).c_str(), 1);
         return;
     }
+    /* Lines are built as std::string, so there is no 64KB buf for a long
+     * name to overrun. ansi_unparse_object returns its static buffer, so
+     * each call gets its own statement: never two in one expression. */
+    std::string header;
+
     switch (Typeof(thing)) {
         case TYPE_ROOM:
-            sprintf(buf, "%.*s" SYSNORMAL "  Owner: %s  Parent: ",
-                    (int) (BUFFER_LEN - strlen(NAME(OWNER(thing))) - 35), ansi_unparse_object(OWNER(player), thing), NAME(OWNER(thing)));
-            strcat(buf, ansi_unparse_object(OWNER(player), DBFETCH(thing)->location));
+            header = ansi_unparse_object(OWNER(player), thing);
+            header += SYSNORMAL "  Owner: ";
+            header += NAME(OWNER(thing));
+            header += "  Parent: ";
+            header += ansi_unparse_object(OWNER(player), DBFETCH(thing)->location);
             break;
         case TYPE_THING:
-            sprintf(buf, "%.*s" SYSNORMAL "  Owner: %s  Value: %d",
-                    (int) (BUFFER_LEN - strlen(NAME(OWNER(thing))) - 35), ansi_unparse_object(OWNER(player), thing), NAME(OWNER(thing)), DBFETCH(thing)->sp.thing.value);
+            header = ansi_unparse_object(OWNER(player), thing);
+            header += SYSNORMAL "  Owner: ";
+            header += NAME(OWNER(thing));
+            header += "  Value: ";
+            header += std::to_string(DBFETCH(thing)->sp.thing.value);
             break;
         case TYPE_PLAYER:
-            sprintf(buf, "%.*s" SYSNORMAL "  %s: %d  ",
-                    (int) (BUFFER_LEN - strlen(NAME(OWNER(thing))) - 35), ansi_unparse_object(OWNER(player), thing), tp_cpennies, DBFETCH(thing)->sp.player.pennies);
+            header = ansi_unparse_object(OWNER(player), thing);
+            header += SYSNORMAL "  ";
+            header += tp_cpennies;
+            header += ": ";
+            header += std::to_string(DBFETCH(thing)->sp.player.pennies);
+            header += "  ";
             break;
         case TYPE_EXIT:
         case TYPE_PROGRAM:
-            sprintf(buf, "%.*s" SYSNORMAL "  Owner: %s", (int) (BUFFER_LEN - strlen(NAME(OWNER(thing))) - 35), ansi_unparse_object(OWNER(player), thing), NAME(OWNER(thing)));
+            header = ansi_unparse_object(OWNER(player), thing);
+            header += SYSNORMAL "  Owner: ";
+            header += NAME(OWNER(thing));
             break;
         case TYPE_GARBAGE:
-            strcpy(buf, ansi_unparse_object(OWNER(player), thing));
+            header = ansi_unparse_object(OWNER(player), thing);
             break;
     }
-    anotify_nolisten(player, buf, 1);
+    anotify_nolisten(player, header.c_str(), 1);
 
 #ifdef VERBOSE_EXAMINE
     anotify_nolisten(player, flag_description(thing), 1);
@@ -795,81 +800,62 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
 #endif /* VERBOSE_EXAMINE */
 
     if (GETDESC(thing)) {
-        sprintf(buf, SYSCYAN "DESC:" SYSAQUA " %s", tct(GETDESC(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSCYAN "DESC:" SYSAQUA " ") + tct(GETDESC(thing))).c_str(), 1);
     }
     if (GETIDESC(thing)) {
-        sprintf(buf, SYSCYAN "IDESC:" SYSAQUA " %s", tct(GETIDESC(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSCYAN "IDESC:" SYSAQUA " ") + tct(GETIDESC(thing))).c_str(), 1);
     }
 
     if (GETANSIDESC(thing)) {
-        sprintf(buf, SYSCYAN "ANSIDESC:" SYSAQUA " %s", tct(GETANSIDESC(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSCYAN "ANSIDESC:" SYSAQUA " ") + tct(GETANSIDESC(thing))).c_str(), 1);
     }
     if (GETIANSIDESC(thing)) {
-        sprintf(buf, SYSCYAN "IANSIDESC:" SYSAQUA " %s", tct(GETIANSIDESC(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSCYAN "IANSIDESC:" SYSAQUA " ") + tct(GETIANSIDESC(thing))).c_str(), 1);
     }
 
     if (GETHTMLDESC(thing)) {
-        sprintf(buf, SYSCYAN "HTMLDESC:" SYSAQUA " %s", tct(GETHTMLDESC(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSCYAN "HTMLDESC:" SYSAQUA " ") + tct(GETHTMLDESC(thing))).c_str(), 1);
     }
     if (GETIHTMLDESC(thing)) {
-        sprintf(buf, SYSCYAN "IHTMLDESC:" SYSAQUA " %s", tct(GETIHTMLDESC(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSCYAN "IHTMLDESC:" SYSAQUA " ") + tct(GETIHTMLDESC(thing))).c_str(), 1);
     }
 
-    sprintf(buf, SYSVIOLET "Key:" SYSPURPLE " %s", unparse_boolexp(ubuf, OWNER(player), GETLOCK(thing), 1));
-    anotify_nolisten(player, buf, 1);
+    anotify_nolisten(player, (std::string(SYSVIOLET "Key:" SYSPURPLE " ") + unparse_boolexp(ubuf, OWNER(player), GETLOCK(thing), 1)).c_str(), 1);
 
-    sprintf(buf, SYSVIOLET "Chown_OK Key:" SYSPURPLE " %s", unparse_boolexp(ubuf, OWNER(player), get_property_lock(thing, CHLK_PROP), 1));
-    anotify_nolisten(player, buf, 1);
+    anotify_nolisten(player, (std::string(SYSVIOLET "Chown_OK Key:" SYSPURPLE " ") + unparse_boolexp(ubuf, OWNER(player), get_property_lock(thing, CHLK_PROP), 1)).c_str(), 1);
 
-    sprintf(buf, SYSVIOLET "Container Key:" SYSPURPLE " %s", unparse_boolexp(ubuf, OWNER(player), get_property_lock(thing, "_/clk"), 1));
-    anotify_nolisten(player, buf, 1);
+    anotify_nolisten(player, (std::string(SYSVIOLET "Container Key:" SYSPURPLE " ") + unparse_boolexp(ubuf, OWNER(player), get_property_lock(thing, "_/clk"), 1)).c_str(), 1);
 
-    sprintf(buf, SYSVIOLET "Force Key:" SYSPURPLE " %s", unparse_boolexp(ubuf, OWNER(player), get_property_lock(thing, "@/flk"), 1));
-    anotify_nolisten(player, buf, 1);
+    anotify_nolisten(player, (std::string(SYSVIOLET "Force Key:" SYSPURPLE " ") + unparse_boolexp(ubuf, OWNER(player), get_property_lock(thing, "@/flk"), 1)).c_str(), 1);
 
     if (GETSUCC(thing)) {
-        sprintf(buf, SYSAQUA "Success:" SYSCYAN " %s", tct(GETSUCC(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Success:" SYSCYAN " ") + tct(GETSUCC(thing))).c_str(), 1);
     }
     if (GETFAIL(thing)) {
-        sprintf(buf, SYSAQUA "Fail:" SYSCYAN " %s", tct(GETFAIL(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Fail:" SYSCYAN " ") + tct(GETFAIL(thing))).c_str(), 1);
     }
     if (GETDROP(thing)) {
-        sprintf(buf, SYSAQUA "Drop:" SYSCYAN " %s", tct(GETDROP(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Drop:" SYSCYAN " ") + tct(GETDROP(thing))).c_str(), 1);
     }
     if (GETOSUCC(thing)) {
-        sprintf(buf, SYSAQUA "Osuccess:" SYSCYAN " %s", tct(GETOSUCC(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Osuccess:" SYSCYAN " ") + tct(GETOSUCC(thing))).c_str(), 1);
     }
     if (GETOFAIL(thing)) {
-        sprintf(buf, SYSAQUA "Ofail:" SYSCYAN " %s", tct(GETOFAIL(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Ofail:" SYSCYAN " ") + tct(GETOFAIL(thing))).c_str(), 1);
     }
     if (GETODROP(thing)) {
-        sprintf(buf, SYSAQUA "Odrop:" SYSCYAN " %s", tct(GETODROP(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Odrop:" SYSCYAN " ") + tct(GETODROP(thing))).c_str(), 1);
     }
 
     if (tp_who_doing && GETDOING(thing)) {
-        sprintf(buf, SYSAQUA "Doing:" SYSCYAN " %s", tct(GETDOING(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Doing:" SYSCYAN " ") + tct(GETDOING(thing))).c_str(), 1);
     }
     if (GETOECHO(thing)) {
-        sprintf(buf, SYSAQUA "Oecho:" SYSCYAN " %s", tct(GETOECHO(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Oecho:" SYSCYAN " ") + tct(GETOECHO(thing))).c_str(), 1);
     }
     if ((Typeof(thing) == TYPE_THING) && (FLAGS(thing) & ZOMBIE)
         && GETPECHO(thing)) {
-        sprintf(buf, SYSAQUA "Pecho:" SYSCYAN " %s", tct(GETPECHO(thing), buf2));
-        anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (std::string(SYSAQUA "Pecho:" SYSCYAN " ") + tct(GETPECHO(thing))).c_str(), 1);
     }
 
     /* Timestamps */
@@ -888,13 +874,12 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
     format_time(buf2, BUFFER_LEN, (char *) SYSFOREST "Lastused:" SYSGREEN " %a %b %e %T %Z %Y", time_tm);
     anotify_nolisten(player, (std::string(buf2) + " by " + (ref_tm < 0 ? "*NOTHING*" : ansi_unparse_object(OWNER(player), ref_tm))).c_str(), 1);
     if (Typeof(thing) == TYPE_PROGRAM) {
-        sprintf(buf, SYSFOREST "Usecount:" SYSGREEN " %d     " SYSFOREST "Instances:" SYSGREEN " %d", DBFETCH(thing)->ts.usecount, DBFETCH(thing)->sp.program.instances);
+        anotify_nolisten(player, (SYSFOREST "Usecount:" SYSGREEN " " + std::to_string(DBFETCH(thing)->ts.usecount)
+                                  + "     " SYSFOREST "Instances:" SYSGREEN " " + std::to_string(DBFETCH(thing)->sp.program.instances)).c_str(), 1);
     } else
-        sprintf(buf, SYSFOREST "Usecount:" SYSGREEN " %d", DBFETCH(thing)->ts.usecount);
-    anotify_nolisten(player, buf, 1);
+        anotify_nolisten(player, (SYSFOREST "Usecount:" SYSGREEN " " + std::to_string(DBFETCH(thing)->ts.usecount)).c_str(), 1);
 
-    sprintf(buf, SYSVIOLET "In Memory:" SYSPURPLE " %d bytes", size_object(thing, 0));
-    anotify_nolisten(player, buf, 1);
+    anotify_nolisten(player, (SYSVIOLET "In Memory:" SYSPURPLE " " + std::to_string(size_object(thing, 0)) + " bytes").c_str(), 1);
 
     anotify_nolisten(player, SYSYELLOW "[ Use 'examine <object>=/' to list root properties. ]", 1);
 
@@ -914,9 +899,11 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
             if (DBFETCH(thing)->exits != NOTHING) {
                 anotify_nolisten(player, SYSBLUE "Exits:", 1);
                 DOLIST(exit, DBFETCH(thing)->exits) {
-                    strcpy(buf, ansi_unparse_object(OWNER(player), exit));
-                    anotify_fmt(player, "%s " SYSCYAN "to %s", buf, ansi_unparse_object(OWNER(player), DBFETCH(exit)->sp.exit.ndest > 0 ? DBFETCH(exit)->sp.exit.dest[0] : NOTHING)
-                        );
+                    std::string e = ansi_unparse_object(OWNER(player), exit);
+
+                    e += " " SYSCYAN "to ";
+                    e += ansi_unparse_object(OWNER(player), DBFETCH(exit)->sp.exit.ndest > 0 ? DBFETCH(exit)->sp.exit.dest[0] : NOTHING);
+                    anotify(player, e.c_str());
                 }
             } else {
                 anotify_nolisten(player, SYSBLUE "No exits.", 1);
@@ -924,27 +911,26 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
 
             /* print dropto if present */
             if (DBFETCH(thing)->sp.room.dropto != NOTHING) {
-                sprintf(buf, SYSAQUA "Dropped objects go to: %s", ansi_unparse_object(OWNER(player), DBFETCH(thing)->sp.room.dropto));
-                anotify_nolisten(player, buf, 1);
+                anotify_nolisten(player, (std::string(SYSAQUA "Dropped objects go to: ") + ansi_unparse_object(OWNER(player), DBFETCH(thing)->sp.room.dropto)).c_str(), 1);
             }
             break;
         case TYPE_THING:
             /* print home */
-            sprintf(buf, SYSAQUA "Home: %s", ansi_unparse_object(OWNER(player), DBFETCH(thing)->sp.thing.home)); /* home */
-            anotify_nolisten(player, buf, 1);
+            anotify_nolisten(player, (std::string(SYSAQUA "Home: ") + ansi_unparse_object(OWNER(player), DBFETCH(thing)->sp.thing.home)).c_str(), 1); /* home */
             /* print location if player can link to it */
             if (DBFETCH(thing)->location != NOTHING && (controls(OWNER(player), DBFETCH(thing)->location)
                                                         || can_link_to(OWNER(player), NOTYPE, DBFETCH(thing)->location))) {
-                sprintf(buf, SYSAQUA "Location: %s", ansi_unparse_object(OWNER(player), DBFETCH(thing)->location));
-                anotify_nolisten(player, buf, 1);
+                anotify_nolisten(player, (std::string(SYSAQUA "Location: ") + ansi_unparse_object(OWNER(player), DBFETCH(thing)->location)).c_str(), 1);
             }
             /* print thing's actions, if any */
             if (DBFETCH(thing)->exits != NOTHING) {
                 anotify_nolisten(player, SYSBLUE "Actions/exits:", 1);
                 DOLIST(exit, DBFETCH(thing)->exits) {
-                    strcpy(buf, ansi_unparse_object(OWNER(player), exit));
-                    anotify_fmt(player, "%s " SYSCYAN "to %s", buf, ansi_unparse_object(OWNER(player), DBFETCH(exit)->sp.exit.ndest > 0 ? DBFETCH(exit)->sp.exit.dest[0] : NOTHING)
-                        );
+                    std::string e = ansi_unparse_object(OWNER(player), exit);
+
+                    e += " " SYSCYAN "to ";
+                    e += ansi_unparse_object(OWNER(player), DBFETCH(exit)->sp.exit.ndest > 0 ? DBFETCH(exit)->sp.exit.dest[0] : NOTHING);
+                    anotify(player, e.c_str());
                 }
             } else {
                 anotify_nolisten(player, SYSBLUE "No actions attached.", 1);
@@ -953,22 +939,22 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
         case TYPE_PLAYER:
 
             /* print home */
-            sprintf(buf, SYSAQUA "Home: %s", ansi_unparse_object(OWNER(player), DBFETCH(thing)->sp.player.home)); /* home */
-            anotify_nolisten(player, buf, 1);
+            anotify_nolisten(player, (std::string(SYSAQUA "Home: ") + ansi_unparse_object(OWNER(player), DBFETCH(thing)->sp.player.home)).c_str(), 1); /* home */
 
             /* print location if player can link to it */
             if (DBFETCH(thing)->location != NOTHING && (controls(OWNER(player), DBFETCH(thing)->location)
                                                         || can_link_to(OWNER(player), NOTYPE, DBFETCH(thing)->location))) {
-                sprintf(buf, SYSAQUA "Location: %s", ansi_unparse_object(OWNER(player), DBFETCH(thing)->location));
-                anotify_nolisten(player, buf, 1);
+                anotify_nolisten(player, (std::string(SYSAQUA "Location: ") + ansi_unparse_object(OWNER(player), DBFETCH(thing)->location)).c_str(), 1);
             }
             /* print player's actions, if any */
             if (DBFETCH(thing)->exits != NOTHING) {
                 anotify_nolisten(player, SYSBLUE "Actions/exits:", 1);
                 DOLIST(exit, DBFETCH(thing)->exits) {
-                    strcpy(buf, ansi_unparse_object(OWNER(player), exit));
-                    anotify_fmt(player, "%s " SYSCYAN "to %s", buf, ansi_unparse_object(player, DBFETCH(exit)->sp.exit.ndest > 0 ? DBFETCH(exit)->sp.exit.dest[0] : NOTHING)
-                        );
+                    std::string e = ansi_unparse_object(OWNER(player), exit);
+
+                    e += " " SYSCYAN "to ";
+                    e += ansi_unparse_object(player, DBFETCH(exit)->sp.exit.ndest > 0 ? DBFETCH(exit)->sp.exit.dest[0] : NOTHING);
+                    anotify(player, e.c_str());
                 }
             } else {
                 anotify_nolisten(player, SYSBLUE "No actions attached.", 1);
@@ -976,8 +962,7 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
             break;
         case TYPE_EXIT:
             if (DBFETCH(thing)->location != NOTHING) {
-                sprintf(buf, SYSAQUA "Source: %s", ansi_unparse_object(OWNER(player), DBFETCH(thing)->location));
-                anotify_nolisten(player, buf, 1);
+                anotify_nolisten(player, (std::string(SYSAQUA "Source: ") + ansi_unparse_object(OWNER(player), DBFETCH(thing)->location)).c_str(), 1);
             }
             /* print destinations */
             if (DBFETCH(thing)->sp.exit.ndest == 0)
@@ -990,8 +975,7 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
                         anotify_nolisten(player, SYSAQUA "Destination: *HOME*", 1);
                         break;
                     default:
-                        sprintf(buf, SYSAQUA "Destination: %s", ansi_unparse_object(OWNER(player), (DBFETCH(thing)->sp.exit.dest)[i]));
-                        anotify_nolisten(player, buf, 1);
+                        anotify_nolisten(player, (std::string(SYSAQUA "Destination: ") + ansi_unparse_object(OWNER(player), (DBFETCH(thing)->sp.exit.dest)[i])).c_str(), 1);
                         break;
                 }
             }
@@ -999,11 +983,11 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
         case TYPE_PROGRAM:
             if (DBFETCH(thing)->sp.program.siz) {
                 struct timeval tv = DBFETCH(thing)->sp.program.proftime;
+                char rt[48];
 
-                sprintf(buf, SYSVIOLET "Program compiled size: " SYSPURPLE "%d instructions", DBFETCH(thing)->sp.program.siz);
-                anotify_nolisten(player, buf, 1);
-                sprintf(buf, SYSVIOLET "Cumulative runtime: " SYSPURPLE "%ld.%06ld seconds", tv.tv_sec, (long int) tv.tv_usec);
-                anotify_nolisten(player, buf, 1);
+                anotify_nolisten(player, (SYSVIOLET "Program compiled size: " SYSPURPLE + std::to_string(DBFETCH(thing)->sp.program.siz) + " instructions").c_str(), 1);
+                snprintf(rt, sizeof(rt), "%ld.%06ld", (long int) tv.tv_sec, (long int) tv.tv_usec);
+                anotify_nolisten(player, (SYSVIOLET "Cumulative runtime: " SYSPURPLE + std::string(rt) + " seconds").c_str(), 1);
             } else {
                 anotify_nolisten(player, SYSVIOLET "Program not compiled.", 1);
             }
@@ -1011,8 +995,7 @@ do_examine(int descr, dbref player, const char *name, const char *dir)
             /* print location if player can link to it */
             if (DBFETCH(thing)->location != NOTHING && (controls(OWNER(player), DBFETCH(thing)->location)
                                                         || can_link_to(OWNER(player), NOTYPE, DBFETCH(thing)->location))) {
-                sprintf(buf, SYSAQUA "Location: %s", ansi_unparse_object(OWNER(player), DBFETCH(thing)->location));
-                anotify_nolisten(player, buf, 1);
+                anotify_nolisten(player, (std::string(SYSAQUA "Location: ") + ansi_unparse_object(OWNER(player), DBFETCH(thing)->location)).c_str(), 1);
             }
             break;
         default:

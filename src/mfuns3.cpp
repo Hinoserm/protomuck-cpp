@@ -17,45 +17,28 @@
 
 extern struct descriptor_data *descriptor_list;
 
-char *
-commandtext(dbref player, char *command, char *text)
+static std::string
+commandtext(dbref player, const char *command, const char *text)
 {
-    static char buf[BUFFER_LEN];
-    char buf2[BUFFER_LEN];
-
-    strcpy(buf2, "");
-
-    strcpy(buf, text);
-    if (FLAG2(player) & F2PUEBLO) {
-        sprintf(buf, "<a xch_cmd=\"%s\">%s</a>", command, text);
-    }
-
-    return (buf);
+    if (FLAG2(player) & F2PUEBLO)
+        return std::string("<a xch_cmd=\"") + command + "\">" + text + "</a>";
+    return text;
 }
 
-char *
-playmidi(dbref player, char *musicurl, char *volume)
+static std::string
+playmidi(dbref player, const char *musicurl, const char *volume)
 {
-    static char buf[BUFFER_LEN];
-
-    strcpy(buf, "");
-
-    if (FLAG2(player) & F2PUEBLO) {
-        sprintf(buf, "<img xch_sound=play href=\"%s\" xch_volume=%s>", musicurl, volume);
-    }
-
-    return (buf);
+    if (FLAG2(player) & F2PUEBLO)
+        return std::string("<img xch_sound=play href=\"") + musicurl + "\" xch_volume=" + volume + ">";
+    return "";
 }
 
-char *
+static std::string
 stopmidi(dbref player)
 {
-    static char buf[BUFFER_LEN];
-
-    if (FLAG2(player) & F2PUEBLO) {
-        sprintf(buf, "<img xch_sound=stop device=midi>");
-    }
-    return (buf);
+    if (FLAG2(player) & F2PUEBLO)
+        return "<img xch_sound=stop device=midi>";
+    return "";
 }
 
 /* Begin MPI stuff here. */
@@ -63,20 +46,20 @@ stopmidi(dbref player)
 const char *
 mfn_command(MFUNARGS)
 {
-    return (commandtext(player, argv[0], argv[1]));
+    strcpyn(buf, BUFFER_LEN, commandtext(player, argv[0], argv[1]).c_str());
+    return buf;
 }
 
 const char *
 mfn_playmidi(MFUNARGS)
 {
-    if (argc == 1)
-        return (playmidi(player, argv[0], "60"));
-    else
-        return (playmidi(player, argv[0], argv[1]));
+    strcpyn(buf, BUFFER_LEN, playmidi(player, argv[0], argc == 1 ? "60" : argv[1]).c_str());
+    return buf;
 }
 
 const char *
 mfn_stopmidi(MFUNARGS)
 {
-    return (stopmidi(player));
+    strcpyn(buf, BUFFER_LEN, stopmidi(player).c_str());
+    return buf;
 }

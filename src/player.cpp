@@ -27,10 +27,13 @@ check_password(dbref player, const char *check_pw)
     /*  database flag. -Hinoserm                        */
 
     if (!password || !*password)
-        return 1;
+        return 0;
 
     if (!db_hash_passwords)
-        return !strcmp(check_pw, password);
+        return check_pw && !strcmp(check_pw, password);
+
+    if (db_hash_tagtoval(password) == HTYPE_NONE)
+        return 0;
 
     if (db_hash_compare(password, check_pw)) {
         switch (db_hash_tagtoval(password)) {
