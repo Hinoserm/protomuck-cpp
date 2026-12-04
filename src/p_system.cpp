@@ -194,9 +194,9 @@ prim_shutdown(PRIM_PROTOTYPE)
     shutdown_flag = 1;
     restart_flag = 0;
     if (oper[0].data.string) {
-        strcat(shutdown_message, SYSWHITE MARK SYSNORMAL);
-        strcat(shutdown_message, oper[0].data.string->data.c_str());
-        strcat(shutdown_message, "\r\n");
+        shutdown_message += SYSWHITE MARK SYSNORMAL;
+        shutdown_message += oper[0].data.string->data.c_str(); /* stop at a NUL, as before */
+        shutdown_message += "\r\n";
     }
 }
 
@@ -212,31 +212,31 @@ prim_restart(PRIM_PROTOTYPE)
     restart_flag = 1;
 
     if (oper[0].data.string) {
-        strcat(restart_message, SYSWHITE MARK SYSNORMAL);
-        strcat(restart_message, oper[0].data.string->data.c_str());
-        strcat(restart_message, "\r\n");
+        restart_message += SYSWHITE MARK SYSNORMAL;
+        restart_message += oper[0].data.string->data.c_str(); /* stop at a NUL, as before */
+        restart_message += "\r\n";
     }
 }
 
 void
 prim_armageddon(PRIM_PROTOTYPE)
 {
-    char buf[BUFFER_LEN];
-
     /* ( s<message> -- ) */
     if (oper[0].type != PROG_STRING)
         abort_interp("String expected.");
 
-    sprintf(buf, "\r\nImmediate shutdown by %s.\r\n", NAME(PSafe));
+    std::string msg = "\r\nImmediate shutdown by ";
+    msg += NAME(PSafe);
+    msg += ".\r\n";
     if (oper[0].data.string) {
-        strcat(buf, SYSWHITE MARK SYSNORMAL);
-        strcat(buf, oper[0].data.string->data.c_str());
-        strcat(buf, "\r\n");
+        msg += SYSWHITE MARK SYSNORMAL;
+        msg += oper[0].data.string->data;
+        msg += "\r\n";
     }
 
     log_status("DDAY(MUF: %d): by %s(%d)\n", program, OkObj(player) ? NAME(player) : "(login)", player);
     fprintf(stderr, "DDAY(MUF: %d): by %s(%d)\n", program, OkObj(player) ? NAME(player) : "(login)", player);
-    close_sockets(buf);
+    close_sockets(msg.c_str());
 
 #ifdef SPAWN_HOST_RESOLVER
     kill_resolver();

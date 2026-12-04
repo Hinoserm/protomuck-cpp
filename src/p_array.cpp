@@ -1197,8 +1197,6 @@ prim_array_get_proplist(PRIM_PROTOTYPE)
 {
     stk_array *nw;
     const char *m;
-    char propname[BUFFER_LEN];
-    char dir[BUFFER_LEN];
     PropPtr prptr;
     int lines = 0, i;
     dbref ref;
@@ -1214,26 +1212,31 @@ prim_array_get_proplist(PRIM_PROTOTYPE)
         abort_interp("String required. (2)");
 
     ref = oper[1].data.objref;
-    strcpy(dir, DoNullInd(oper[0].data.string));
-    if (!*dir)
-        strcpy(dir, "/");
+    std::string dir = DoNullInd(oper[0].data.string);
+    std::string propname;
+    if (dir.empty())
+        dir = "/";
 
-    sprintf(propname, "%s#", dir);
-    if (!(lines = get_property_value(ref, propname))) {
-        if ((m = get_property_class(ref, propname)))
+    /* The list's count prop is as protected as the list itself. */
+    if (!prop_read_perms(ProgUID, ref, dir.c_str(), mlev))
+        abort_interp(tp_noperm_mesg);
+
+    propname = dir + '#';
+    if (!(lines = get_property_value(ref, propname.c_str()))) {
+        if ((m = get_property_class(ref, propname.c_str())))
             lines = atoi(m);
 
         if (!lines) {
-            sprintf(propname, "%s", dir);
-            if (!(lines = get_property_value(ref, propname)))
-                if ((m = get_property_class(ref, propname)))
+            propname = dir;
+            if (!(lines = get_property_value(ref, propname.c_str())))
+                if ((m = get_property_class(ref, propname.c_str())))
                     lines = atoi(m);
 
         }
         if (!lines) {
-            sprintf(propname, "%s%c#", dir, PROPDIR_DELIMITER);
-            if (!(lines = get_property_value(ref, propname)))
-                if ((m = get_property_class(ref, propname)))
+            propname = dir + PROPDIR_DELIMITER + '#';
+            if (!(lines = get_property_value(ref, propname.c_str())))
+                if ((m = get_property_class(ref, propname.c_str())))
                     lines = atoi(m);
         }
 
@@ -1243,16 +1246,16 @@ prim_array_get_proplist(PRIM_PROTOTYPE)
 
     if (lines) {
         for (i = 1; i <= lines; i++) {
-            sprintf(propname, "%s#%c%d", dir, PROPDIR_DELIMITER, i);
-            if (!(prptr = get_property(ref, propname))) {
-                sprintf(propname, "%s%c%d", dir, PROPDIR_DELIMITER, i);
-                if (!(prptr = get_property(ref, propname))) {
-                    sprintf(propname, "%s%d", dir, i);
-                    prptr = get_property(ref, propname);
+            propname = dir + '#' + PROPDIR_DELIMITER + std::to_string(i);
+            if (!(prptr = get_property(ref, propname.c_str()))) {
+                propname = dir + PROPDIR_DELIMITER + std::to_string(i);
+                if (!(prptr = get_property(ref, propname.c_str()))) {
+                    propname = dir + std::to_string(i);
+                    prptr = get_property(ref, propname.c_str());
                 }
             }
 
-            if (prop_read_perms(ProgUID, ref, propname, mlev)) {
+            if (prop_read_perms(ProgUID, ref, propname.c_str(), mlev)) {
                 if (!prptr) {
                     temp2.type = PROG_STRING;
                     temp2.data.string = NULL;
@@ -1322,6 +1325,13 @@ prim_array_put_propvals(PRIM_PROTOTYPE)
 
     ref = oper[2].data.objref;
     arr = oper[0].data.array;
+
+    /* The same gate SETPROP applies. */
+    if (tp_db_readonly)
+        abort_interp(DBRO_MESG);
+    CHECKREMOTE(ref);
+    if ((mlev < LM2) && (!permissions(mlev, ProgUID, ref)))
+        abort_interp(tp_noperm_mesg);
 
     if (array_first(arr, &temp1)) {
         struct inst *oper4;
@@ -1406,6 +1416,14 @@ prim_array_put_proplist(PRIM_PROTOTYPE)
     ref = oper[2].data.objref;
     dir = DoNullInd(oper[1].data.string);
     arr = oper[0].data.array;
+
+    /* The same gate SETPROP applies. */
+    if (tp_db_readonly)
+        abort_interp(DBRO_MESG);
+    CHECKREMOTE(ref);
+    if ((mlev < LM2) && (!permissions(mlev, ProgUID, ref)))
+        abort_interp(tp_noperm_mesg);
+
     /* the names are std::string: dir fills a BUFFER_LEN buffer by itself,
      * and only 'P' was checked for room */
     for (fmtin = tp_proplist_counter_fmt; *fmtin; fmtin++) {
@@ -1610,12 +1628,19 @@ prim_array_put_reflist(PRIM_PROTOTYPE)
     ref = oper[2].data.objref;
     strcpy(dir, DoNullInd(oper[1].data.string));
 
+    /* Every check must come before remove_property: the old order
+     * deleted the props and only then refused permission. */
+    if (tp_db_readonly)
+        abort_interp(DBRO_MESG);
+    CHECKREMOTE(ref);
+    if ((mlev < LM2) && (!permissions(mlev, ProgUID, ref)))
+        abort_interp(tp_noperm_mesg);
+    if (!prop_write_perms(ProgUID, ref, dir, mlev))
+        abort_interp(tp_noperm_mesg);
+
     remove_property(ref, dir);
     arr = oper[0].data.array;
     buf[0] = '\0';
-
-    if (!prop_write_perms(ProgUID, ref, dir, mlev))
-        abort_interp(tp_noperm_mesg);
 
     out = buf;
     if (array_first(arr, &temp1)) {
@@ -2317,12 +2342,7 @@ void
 prim_array_string_fragment(PRIM_PROTOTYPE)
 {
     stk_array *nu;
-    const char *tempPtr;
-    int nChunkSize = 0;
-    int nCount = 0;
-    int nStrLen = 0;
     struct inst temp1, temp2, temp3;
-    static char buf[BUFFER_LEN];
 
     temp1 = oper[0];
     temp2 = oper[1];
@@ -2334,34 +2354,20 @@ prim_array_string_fragment(PRIM_PROTOTYPE)
         abort_interp("Argument must be greater than 0. (2)");
     CHECKOFLOW(1);
 
-    nChunkSize = temp1.data.number;
+    /* size_t, never narrowed to int (2^31 used to become INT_MIN), and
+     * each piece is copied straight out of the source string, so there
+     * is no staging buffer for a large chunk size to overrun. */
+    size_t chunk = (size_t) temp1.data.number;
 
     nu = new_array_packed(0, 0);
 
     if (temp2.data.string) {
-        nStrLen = temp2.data.string->length();
-        tempPtr = temp2.data.string->data.c_str();
+        const std::string &s = temp2.data.string->data;
 
-        while (nCount + nChunkSize < nStrLen) {
-            strncpy(buf, tempPtr, nChunkSize);
-            *(buf + nChunkSize) = '\0';
-
+        for (size_t pos = 0; pos < s.size(); pos += chunk) {
             temp3.type = PROG_STRING;
-            temp3.data.string = alloc_prog_string(buf);
-            array_appenditem(&nu, &temp3);
-            CLEAR(&temp3);
-
-            nCount += nChunkSize;
-            tempPtr += nChunkSize;
-        }
-
-        if (nCount != nStrLen) {
-            /* One last bit of string to process */
-            strncpy(buf, tempPtr, nStrLen - nCount);
-            *(buf + (nStrLen - nCount)) = '\0';
-
-            temp3.type = PROG_STRING;
-            temp3.data.string = alloc_prog_string(buf);
+            temp3.data.string = alloc_prog_string_exact(s.data() + pos,
+                                                        (int) std::min(chunk, s.size() - pos), -2);
             array_appenditem(&nu, &temp3);
             CLEAR(&temp3);
         }

@@ -204,16 +204,30 @@ skip_whitespace(const char **parsebuf)
 }
 
 static struct boolexp *parse_boolexp_E(int descr, const char **parsebuf, dbref player, int dbloadp); /* defined below */
-static struct boolexp *parse_boolprop(char *buf); /* defined below */
+static struct boolexp *parse_boolprop(const char *buf); /* defined below */
+
+/* Each '(' or '!' in a lock recursed into parse_boolexp_F, and each
+ * call held a 64KB buffer on the stack, so "@lock me=!!!!...me" with a
+ * thousand '!' overflowed the C stack and crashed the server. Nesting
+ * is capped, and the name buffer now lives on the heap. -Maple */
+#define MAX_BOOLEXP_NESTING 256
+static int boolexp_nesting = 0;
+
+struct boolexp_nesting_guard {
+    boolexp_nesting_guard() { ++boolexp_nesting; }
+    ~boolexp_nesting_guard() { --boolexp_nesting; }
+};
 
 /* F -> (E); F -> !F; F -> object identifier */
 static struct boolexp *
 parse_boolexp_F(int descr, const char **parsebuf, dbref player, int dbloadp)
 {
     struct boolexp *b;
-    char *p;
     struct match_data md;
-    char buf[BUFFER_LEN];
+    boolexp_nesting_guard nesting_guard;
+
+    if (boolexp_nesting > MAX_BOOLEXP_NESTING)
+        return TRUE_BOOLEXP;    /* refused, like any unparseable lock */
 
     skip_whitespace(parsebuf);
     switch (**parsebuf) {
@@ -240,28 +254,30 @@ parse_boolexp_F(int descr, const char **parsebuf, dbref player, int dbloadp)
                 return b;
             }
             /* break */
-        default:
+        default: {
             /* must have hit an object ref */
-            /* load the name into our buffer */
-            p = buf;
+            /* load the name into a std::string, sized by the name itself
+             * and built only here, not zero-filled on every '(' and '!' */
+            std::string name;
+
             while (**parsebuf && **parsebuf != AND_TOKEN && **parsebuf != OR_TOKEN && **parsebuf != ')') {
-                *p++ = *(*parsebuf)++;
+                name += *(*parsebuf)++;
             }
-            /* strip trailing whitespace */
-            *p-- = '\0';
-            while (isspace(*p))
-                *p-- = '\0';
+            /* strip trailing whitespace (empty() keeps an empty term
+             * from reading before the start of the name) */
+            while (!name.empty() && isspace((unsigned char) name.back()))
+                name.pop_back();
 
             /* check to see if this is a property expression */
-            if (index(buf, PROP_DELIMITER)) {
-                return parse_boolprop(buf);
+            if (name.find(PROP_DELIMITER) != std::string::npos) {
+                return parse_boolprop(name.c_str());
             }
             b = alloc_boolnode();
             b->type = BOOLEXP_CONST;
 
             /* do the match */
             if (!dbloadp) {
-                init_match(descr, player, buf, TYPE_THING, &md);
+                init_match(descr, player, name.c_str(), TYPE_THING, &md);
                 match_neighbor(&md);
                 match_possession(&md);
                 match_me(&md);
@@ -272,22 +288,22 @@ parse_boolexp_F(int descr, const char **parsebuf, dbref player, int dbloadp)
                 b->thing = match_result(&md);
 
                 if (b->thing == NOTHING) {
-                    notify(player, (std::string("I don't see ") + buf + " here.").c_str());
+                    notify(player, ("I don't see " + name + " here.").c_str());
                     free_boolnode(b);
                     return TRUE_BOOLEXP;
                 } else if (b->thing == AMBIGUOUS) {
-                    notify(player, (std::string("I don't know which ") + buf + " you mean!").c_str());
+                    notify(player, ("I don't know which " + name + " you mean!").c_str());
                     free_boolnode(b);
                     return TRUE_BOOLEXP;
                 } else {
                     return b;
                 }
             } else {
-                if (*buf != NUMBER_TOKEN || !number(buf + 1)) {
+                if (name.empty() || name[0] != NUMBER_TOKEN || !number(name.c_str() + 1)) {
                     free_boolnode(b);
                     return TRUE_BOOLEXP;
                 }
-                b->thing = (dbref) atoi(buf + 1);
+                b->thing = (dbref) atoi(name.c_str() + 1);
                 if (b->thing < 0 || b->thing >= db_top || Typeof(b->thing) == TYPE_GARBAGE) {
                     free_boolnode(b);
                     return TRUE_BOOLEXP;
@@ -296,6 +312,7 @@ parse_boolexp_F(int descr, const char **parsebuf, dbref player, int dbloadp)
                 }
             }
             /* break */
+        }
     }
 }
 
@@ -366,7 +383,7 @@ parse_boolexp(int descr, dbref player, const char *buf, int dbloadp)
 /* parse a property expression
    If this gets changed, please also remember to modify set.c       */
 static struct boolexp *
-parse_boolprop(char *buf)
+parse_boolprop(const char *buf)
 {
     char *type = alloc_string(buf);
     char *pclass = (char *) index(type, PROP_DELIMITER);

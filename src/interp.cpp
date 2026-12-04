@@ -397,8 +397,12 @@ RCLEAR(struct inst *oper, const char *file, int line)
                 } else if (oper->data.sock->is_player == -1) {
                     struct descriptor_data *d;
 
-                    d = get_descr(oper->data.sock->socknum, NOTHING);
-                    if (d)
+                    /* Only the descriptor this socket became, and only
+                     * if it still holds the same fd; an fd lookup alone
+                     * could shut down an unrelated connection that had
+                     * reused the number. -Maple */
+                    d = descrdata_by_descr(oper->data.sock->handoff_descr);
+                    if (d && d->fd == oper->data.sock->socknum)
                         shutdownsock(d);
                 }
             }
@@ -1172,6 +1176,20 @@ calc_profile_timing(dbref prog, struct frame *fr)
 }
 
 static int interp_depth = 0;
+
+/* interp_loop calls that are running inside one another right now, on
+ * the C stack. The frame "level" bookkeeping never rose for a nested
+ * run started by a lock check or MOVETO (TESTLOCK, LOCKED?, ...), so a
+ * program lock that tested itself recursed until the C stack (64KB of
+ * dbuf per level) overflowed and took the server down. This counts
+ * real nesting and refuses to go deeper than MAX_INTERP_NESTING. -Maple */
+#define MAX_INTERP_NESTING 16
+static int interp_c_nesting = 0;
+
+struct interp_nesting_guard {
+    interp_nesting_guard() { ++interp_c_nesting; }
+    ~interp_nesting_guard() { --interp_c_nesting; }
+};
 void
 do_abort_loop(dbref player, dbref program, const char *msg, struct frame *fr, struct inst *pc, int atop, int stop, struct inst *clinst1, struct inst *clinst2)
 {
@@ -1261,6 +1279,8 @@ interp_loop(dbref player, dbref program, struct frame *fr, int rettyp)
     struct timeval start_time, current_time;
     struct descriptor_data *curdescr = NULL;
 
+    interp_nesting_guard nesting_guard;
+
     if (interp_depth) {
         fr->level = interp_depth++;
         interp_depth = 0;
@@ -1294,6 +1314,8 @@ interp_loop(dbref player, dbref program, struct frame *fr, int rettyp)
         DBFETCH(program)->sp.program.profuses++;
         DBFETCH(program)->sp.program.instances++;
     }
+    if (interp_c_nesting > MAX_INTERP_NESTING)
+        abort_loop_hard("Program nesting too deep (locks or moves calling programs).", NULL, NULL);
     ts_useobject(player, program);
     fr->err = 0;
     instr_count = 0;
@@ -1321,6 +1343,13 @@ interp_loop(dbref player, dbref program, struct frame *fr, int rettyp)
         if (fr->ainttop && !fr->ainttop->ret) {
             struct muf_ainterrupt *a = fr->ainttop;
 
+            /* Each interrupt pushes 3 items and a return address with
+             * no check, and ONEVENT can queue any number of them, so
+             * 400 handlers wrote far past the end of the stack. */
+            if (atop + 3 > STACK_SIZE)
+                abort_loop("Stack overflow while starting an event interrupt.", NULL, NULL);
+            if (stop >= ADDR_SIZE)
+                abort_loop("System stack overflow while starting an event interrupt.", NULL, NULL);
             sys[stop].progref = program;
             sys[stop++].offset = pc; /* create return point for EXIT */
             a->ret = pc;        /* store program's current execution point. */
@@ -1698,6 +1727,9 @@ interp_loop(dbref player, dbref program, struct frame *fr, int rettyp)
                 sys[stop].progref = program;
                 sys[stop++].offset = pc + 1;
                 if (program != temp1->data.addr->progref) {
+                    /* st[] holds ADDR_SIZE entries: the 256th switch wrote one past */
+                    if (fr->caller.top >= ADDR_SIZE - 1)
+                        abort_loop("Program call stack overflow", temp1, NULL);
                     program = temp1->data.addr->progref;
                     fr->caller.st[++fr->caller.top] = program;
                     mlev = ProgMLevel(program);
@@ -1773,6 +1805,8 @@ interp_loop(dbref player, dbref program, struct frame *fr, int rettyp)
                 }
                 stop++;
                 if (temp1->data.objref != program) {
+                    if (fr->caller.top >= ADDR_SIZE - 1)
+                        abort_loop("Program call stack overflow", NULL, NULL);
                     calc_profile_timing(program, fr);
                     gettimeofday(&fr->proftime, NULL);
                     program = temp1->data.objref;

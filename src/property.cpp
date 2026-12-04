@@ -9,6 +9,7 @@
 #include "externs.h"
 #include "interface.h"
 #include "nan.h"
+#include <string>
 
 #ifdef COMPRESS
 #ifdef ARCHAIC_DATABASES
@@ -82,6 +83,21 @@ set_property_nofetch(dbref object, const char *pname, PData * dat, bool pure)
 
     if (!*buf)
         return;
+
+    /* Every directory level costs a level of recursion wherever props
+     * are walked (dump, load, copy, free). "@set me=a/a/a/.../x:1" with
+     * a thousand levels made the database dump overflow its stack, so
+     * the forked dump child died and the game silently stopped saving.
+     * Refuse paths deeper than MAX_PROPDIR_DEPTH. */
+    {
+        int depth = 1;
+
+        for (n = buf; *n; n++)
+            if (*n == PROPDIR_DELIMITER && n[1] && n[1] != PROPDIR_DELIMITER)
+                depth++;
+        if (depth > MAX_PROPDIR_DEPTH)
+            return;
+    }
 
     if ((!(FLAGS(object) & LISTENER)) &&
         (string_prefix(buf, "_listen") ||
@@ -582,40 +598,61 @@ next_prop(PropPtr list, PropPtr prop, char *name)
  * Call with name set to "" to get the first property of the root propdir.
  */
 
-char *
-next_prop_name(dbref player, char *outbuf, char *name)
+bool
+next_prop_name(dbref player, std::string &out, const char *name)
 {
-    char *ptr;
+    /* Built in a local string and moved into out at the end, so a
+     * caller may pass out.c_str() as name. */
+    std::string res;
     PropNameCopy buf(name);
     PropPtr p, l;
 
     if (!*name || name[strlen(name) - 1] == PROPDIR_DELIMITER) {
         l = DBFETCH(player)->properties;
         p = propdir_first_elem(l, buf.data());
-        if (!p) {
-            *outbuf = '\0';
-            return NULL;
-        }
-        strcat(strcpy(outbuf, name), PropName(p));
+        if (!p)
+            return false;
+        res = std::string(name) + PropName(p);
     } else {
 /*        if (!(get_property(player,name))) {
 	   *outbuf = '\0';
 	   return NULL;
 	}
 */
+        const char *slash;
+
         l = DBFETCH(player)->properties;
         p = propdir_next_elem(l, buf.data());
-        if (!p) {
-            *outbuf = '\0';
-            return NULL;
-        }
-        strcpy(outbuf, name);
-        ptr = rindex(outbuf, PROPDIR_DELIMITER);
-        if (!ptr)
-            ptr = outbuf;
-        *(ptr++) = PROPDIR_DELIMITER;
-        strcpy(ptr, PropName(p));
+        if (!p)
+            return false;
+        /* swap the last path component for the next prop's name (a
+         * name with no '/' gives "/" + propname, as rindex did) */
+        slash = strrchr(name, PROPDIR_DELIMITER);
+        res.assign(name, slash ? slash - name : 0);
+        res += PROPDIR_DELIMITER;
+        res += PropName(p);
     }
+    out = std::move(res);
+    return true;
+}
+
+char *
+next_prop_name(dbref player, char *outbuf, const char *name, size_t outlen)
+{
+    /* name is the caller's path as typed, and propdir lookups ignore
+     * repeated '/', so a 60KB "d////..." still finds dir d; joined with
+     * a long prop name it ran past outbuf ({listprops} smashed a 64KB
+     * stack buffer this way). The name is built as a std::string and
+     * copied out only when it fits; when it does not, the listing ends
+     * as if there were no more properties. Building it apart from
+     * outbuf also lets callers pass the same buffer as name. */
+    std::string s;
+
+    if (!next_prop_name(player, s, name) || s.size() >= outlen) {
+        *outbuf = '\0';
+        return NULL;
+    }
+    memcpy(outbuf, s.c_str(), s.size() + 1);
     return outbuf;
 }
 
@@ -720,48 +757,38 @@ envpropstr(dbref *where, const char *propname)
 
 
 #ifndef SANITY
-char *
-displayprop(dbref player, dbref obj, const char *name, char *buf)
+std::string
+displayprop(dbref player, dbref obj, const char *name)
 {
-    char mybuf[BUFFER_LEN], tbuf[BUFFER_LEN];
-    int pdflag;
+    char ubuf[BUFFER_LEN];
+    char num[32];
+    std::string pname;
     PropPtr p = get_property(obj, name);
 
-    if (!p) {
-        sprintf(buf, SYSGLOOM "%s: No such property.", name);
-        return buf;
-    }
+    if (!p)
+        return std::string(SYSGLOOM) + name + ": No such property.";
 
-    pdflag = (PropDir(p) != NULL);
-    sprintf(tbuf, "%.*s%c", (BUFFER_LEN / 4), name, (pdflag) ? PROPDIR_DELIMITER : '\0');
-    tct(tbuf, mybuf);
+    pname = tct((std::string(name) + (PropDir(p) ? std::string(1, PROPDIR_DELIMITER) : std::string())).c_str());
     switch (PropType(p)) {
         case PROP_STRTYP:
-            sprintf(buf, SYSAQUA "str " SYSGREEN "%s" SYSRED ":" SYSCYAN "%.*s", mybuf, (BUFFER_LEN / 2), tct(PropDataUNCStr(p), tbuf));
-            break;
+            /* PropDataUNCStr may hand back a static buffer: keep it the
+             * only such call in the expression */
+            return SYSAQUA "str " SYSGREEN + pname + SYSRED ":" SYSCYAN + tct(PropDataUNCStr(p));
         case PROP_REFTYP:
-            sprintf(buf, SYSBROWN "ref " SYSGREEN "%s" SYSRED ":%s", mybuf, ansi_unparse_object(player, PropDataRef(p)));
-            break;
+            return SYSBROWN "ref " SYSGREEN + pname + SYSRED ":" + ansi_unparse_object(player, PropDataRef(p));
         case PROP_INTTYP:
-            sprintf(buf, SYSFOREST "int " SYSGREEN "%s" SYSRED ":" SYSYELLOW "%lld", mybuf, (long long) PropDataVal(p));
-            break;
+            return SYSFOREST "int " SYSGREEN + pname + SYSRED ":" SYSYELLOW + std::to_string((long long) PropDataVal(p));
         case PROP_FLTTYP:
-            sprintf(buf, SYSNAVY "flt " SYSGREEN "%s" SYSRED ":" SYSBROWN "%.15g", mybuf, PropDataFVal(p));
-            break;
+            snprintf(num, sizeof(num), "%.15g", PropDataFVal(p));
+            return SYSNAVY "flt " SYSGREEN + pname + SYSRED ":" SYSBROWN + num;
         case PROP_LOKTYP:
-            if (PropFlags(p) & PROP_ISUNLOADED) {
-                sprintf(buf, SYSCRIMSON "lok " SYSGREEN "%s" SYSRED ":" SYSPURPLE "*UNLOCKED*", mybuf);
-            } else {
-                char ubuf[BUFFER_LEN];
-
-                sprintf(buf, SYSCRIMSON "lok " SYSGREEN "%s" SYSRED ":" SYSPURPLE "%.*s", mybuf, (BUFFER_LEN / 2), tct(unparse_boolexp(ubuf, player, PropDataLok(p), 1), tbuf));
-            }
-            break;
+            if (PropFlags(p) & PROP_ISUNLOADED)
+                return SYSCRIMSON "lok " SYSGREEN + pname + SYSRED ":" SYSPURPLE "*UNLOCKED*";
+            return SYSCRIMSON "lok " SYSGREEN + pname + SYSRED ":" SYSPURPLE + tct(unparse_boolexp(ubuf, player, PropDataLok(p), 1));
         case PROP_DIRTYP:
-            sprintf(buf, SYSWHITE "dir " SYSGREEN "%s" SYSRED ":", mybuf);
-            break;
+            return SYSWHITE "dir " SYSGREEN + pname + SYSRED ":";
     }
-    return buf;
+    return std::string();
 }
 #endif
 
@@ -913,10 +940,12 @@ db_getprops(FILE * f, dbref obj)
 void
 db_putprop(FILE * f, const char *dir, PropPtr p)
 {
-    char buf[BUFFER_LEN * 2];
+    /* A prop path and a string value can each be nearly BUFFER_LEN, and
+     * every newline in the value is written as two bytes, so the line
+     * could outgrow the old 2*BUFFER_LEN stack buffer. */
+    std::string out;
     char fbuf[BUFFER_LEN];
     char num[24];               /* fits a 64-bit int and sign */
-    char *ptr;
     const char *ptr2;
     char ubuf[BUFFER_LEN];
 
@@ -924,16 +953,11 @@ db_putprop(FILE * f, const char *dir, PropPtr p)
     if (PropType(p) == PROP_DIRTYP)
         return;
 
-    for (ptr = buf, ptr2 = dir + 1; *ptr2;)
-        *ptr++ = *ptr2++;
-    for (ptr2 = PropName(p); *ptr2;)
-        *ptr++ = *ptr2++;
-    *ptr++ = PROP_DELIMITER;
-
-    ptr2 = intostr(num, PropFlagsRaw(p) & ~(PROP_TOUCHED | PROP_ISUNLOADED | PROP_NOASCIICHK));
-    while (*ptr2)
-        *ptr++ = *ptr2++;
-    *ptr++ = PROP_DELIMITER;
+    out += dir + 1;
+    out += PropName(p);
+    out += (char) PROP_DELIMITER;
+    out += intostr(num, PropFlagsRaw(p) & ~(PROP_TOUCHED | PROP_ISUNLOADED | PROP_NOASCIICHK));
+    out += (char) PROP_DELIMITER;
 
     ptr2 = "";
     switch (PropType(p)) {
@@ -969,17 +993,16 @@ db_putprop(FILE * f, const char *dir, PropPtr p)
             ptr2 = unparse_boolexp(ubuf, (dbref) 1, PropDataLok(p), 0);
             break;
     }
-    while (*ptr2)
-        if (*ptr2 != '\n')
-            *ptr++ = *ptr2++;
-        else {
-            *ptr++ = '\\';
-            *ptr++ = 'n';
-            ptr2++;
+    for (; *ptr2; ptr2++) {
+        if (*ptr2 != '\n') {
+            out += *ptr2;
+        } else {
+            out += '\\';
+            out += 'n';
         }
-    *ptr++ = '\n';
-    *ptr++ = '\0';
-    if (fputs(buf, f) == EOF) {
+    }
+    out += '\n';
+    if (fputs(out.c_str(), f) == EOF) {
         fprintf(stderr, "PANIC: Unable to write to db to write prop.\n");
         abort();
     }
@@ -989,8 +1012,6 @@ db_putprop(FILE * f, const char *dir, PropPtr p)
 void
 db_dump_props_rec(struct object *o, FILE * f, const char *dir, PropPtr p)
 {
-    char buf[BUFFER_LEN];
-
     if (!p)
         return;
 
@@ -999,8 +1020,12 @@ db_dump_props_rec(struct object *o, FILE * f, const char *dir, PropPtr p)
     db_putprop(f, dir, p);
 
     if (PropDir(p)) {
-        sprintf(buf, "%s%s%c", dir, PropName(p), PROPDIR_DELIMITER);
-        db_dump_props_rec(o, f, buf, PropDir(p));
+        /* on the heap: a 64KB stack buffer per directory level let a
+         * deep prop path overflow the dump's stack (and sprintf could
+         * run past it with a long path) */
+        std::string sub = std::string(dir) + PropName(p) + (char) PROPDIR_DELIMITER;
+
+        db_dump_props_rec(o, f, sub.c_str(), PropDir(p));
     }
     db_dump_props_rec(o, f, dir, AVL_RT(p));
 }

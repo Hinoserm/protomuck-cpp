@@ -376,11 +376,13 @@ do_link(int descr, dbref player, const char *thing_name, const char *dest_name)
                     return;
                 }
             } else {
-                if (!payfor(player, tp_link_cost + tp_exit_cost)) {
-                    anotify_fmt(player, CFAIL "It costs %d %s to link this exit.", (tp_link_cost + tp_exit_cost), (tp_link_cost + tp_exit_cost == 1) ? tp_penny : tp_pennies);
-                    return;
-                } else if (!Builder(player)) {
+                /* the builder check came after payment, so a player
+                 * without a builder bit paid and got nothing */
+                if (!Builder(player)) {
                     anotify_nolisten2(player, CFAIL NOBBIT_MESG);
+                    return;
+                } else if (!payfor(player, tp_link_cost + tp_exit_cost)) {
+                    anotify_fmt(player, CFAIL "It costs %d %s to link this exit.", (tp_link_cost + tp_exit_cost), (tp_link_cost + tp_exit_cost == 1) ? tp_penny : tp_pennies);
                     return;
                 } else {
                     /* pay the owner for his loss */
@@ -396,14 +398,20 @@ do_link(int descr, dbref player, const char *thing_name, const char *dest_name)
 
             if (!(ndest = link_exit(descr, player, thing, (char *) dest_name, good_dest))) {
                 anotify_nolisten2(player, CFAIL "No destinations linked.");
-                DBFETCH(player)->sp.player.pennies += tp_link_cost; /* Refund! */
-                DBDIRTY(player);
+                /* Refund what payfor() actually took, to whom it took it
+                 * from: payfor charges OWNER(player) and charges Mage
+                 * and NO_PAY players nothing, so refunding them minted
+                 * money. -Maple */
+                if (!(Mage(OWNER(player)) || (POWERS(OWNER(player)) & POW_NO_PAY))) {
+                    DBFETCH(OWNER(player))->sp.player.pennies += tp_link_cost; /* Refund! */
+                    DBDIRTY(OWNER(player));
+                }
                 break;
             }
 
             DBFETCH(thing)->sp.exit.ndest = ndest;
             if (DBFETCH(thing)->sp.exit.dest)
-                delete DBFETCH(thing)->sp.exit.dest;
+                delete[] DBFETCH(thing)->sp.exit.dest; /* allocated with new dbref[] */
 
             DBFETCH(thing)->sp.exit.dest = new dbref[ndest];
 

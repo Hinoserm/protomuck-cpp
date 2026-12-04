@@ -274,7 +274,11 @@ show_subfile(dbref player, const char *dir, const char *topic, const char *seg, 
     if (!topic || !*topic)
         return 0;
 
-    if ((*topic == '.') || (*topic == '~') || (index(topic, '/'))) {
+    /* Reject both separators: on Windows a backslash is one too, and
+     * "a\..\..\file" walked out of the help directory. A ':' would let
+     * a drive letter in. -Maple */
+    if ((*topic == '.') || (*topic == '~') || strchr(topic, '/') || strchr(topic, '\\')
+        || strchr(topic, ':') || strstr(topic, "..")) {
         return 0;
     }
     if (strlen(topic) > 63)

@@ -390,14 +390,14 @@ mfn_concat(MFUNARGS)
 const char *
 mfn_select(MFUNARGS)
 {
-    char origprop[BUFFER_LEN];
+    std::string origprop;
     char propname[BUFFER_LEN];
-    char bestname[BUFFER_LEN];
+    std::string bestname;
     dbref obj = what;
     dbref bestobj = NOTHING;
     char *pname;
     const char *ptr;
-    char *out, *in;
+    const char *in;
     int i, targval, bestval;
     int baselen;
     int limit;
@@ -432,37 +432,36 @@ mfn_select(MFUNARGS)
      */
 
     /* First, normalize the base propname */
-    out = origprop;
+    /* A leading '/' is added, so a full-length argument comes out one
+     * byte longer than argv[1]; built as a std::string so that byte
+     * has room. */
     in = argv[1];
     while (*in) {
-        *out++ = PROPDIR_DELIMITER;
+        origprop.push_back(PROPDIR_DELIMITER);
         while (*in == PROPDIR_DELIMITER)
             in++;
         while (*in && *in != PROPDIR_DELIMITER)
-            *out++ = *in++;
+            origprop.push_back(*in++);
     }
-    *out++ = '\0';
 
     i = targval;
-    bestname[0] = '\0';
     bestval = 0;
-    baselen = strlen(origprop);
+    baselen = (int) origprop.size();
     for (; obj != NOTHING; obj = getparent(obj)) {
-        pname = next_prop_name(obj, propname, origprop);
-        while (pname && string_prefix(pname, origprop)) {
+        pname = next_prop_name(obj, propname, origprop.data());
+        while (pname && string_prefix(pname, origprop.c_str())) {
             ptr = pname + baselen;
             if (*ptr == NUMBER_TOKEN)
                 ptr++;
             if (!*ptr && is_propdir(obj, pname)) {
                 char propname2[BUFFER_LEN];
                 char *pname2;
-                int sublen = strlen(pname);
+                std::string dirname(pname);
 
-                pname2 = strcpy(propname2, pname);
-                propname2[sublen++] = PROPDIR_DELIMITER;
-                propname2[sublen] = '\0';
+                dirname += PROPDIR_DELIMITER;   /* std::string: room for the '/' */
+                int sublen = (int) dirname.size();
 
-                pname2 = next_prop_name(obj, propname2, pname2);
+                pname2 = next_prop_name(obj, propname2, dirname.data());
                 while (pname2) {
                     ptr = pname2 + sublen;
                     if (number(ptr)) {
@@ -470,7 +469,7 @@ mfn_select(MFUNARGS)
                         if (bestval < i && i <= targval) {
                             bestval = i;
                             bestobj = obj;
-                            strcpy(bestname, pname2);
+                            bestname = pname2;
                         }
                     }
                     pname2 = next_prop_name(obj, propname2, pname2);
@@ -482,15 +481,15 @@ mfn_select(MFUNARGS)
                 if (bestval < i && i <= targval) {
                     bestval = i;
                     bestobj = obj;
-                    strcpy(bestname, pname);
+                    bestname = pname;
                 }
             }
             pname = next_prop_name(obj, propname, pname);
         }
     }
 
-    if (*bestname) {
-        ptr = safegetprop_strict(player, bestobj, perms, bestname);
+    if (!bestname.empty()) {
+        ptr = safegetprop_strict(player, bestobj, perms, bestname.c_str());
         if (!ptr)
             ABORT_MPI("SELECT", "Failed property read.");
     } else {
@@ -709,6 +708,22 @@ mfn_pronouns(MFUNARGS)
 }
 
 
+/* {ontime} and {idle} must not reveal a player that WHO hides from
+ * this viewer: a hidden ("ch") connection, or a DARK player when
+ * who_hides_dark is set, unless the player is LIGHT. */
+static bool
+mpi_who_hidden(dbref obj, dbref perms)
+{
+    bool hide;
+
+    if (Mageperms(perms))
+        return false;
+    hide = (FLAG2(obj) & F2HIDDEN) || (tp_who_hides_dark && (FLAGS(obj) & DARK));
+    if (FLAG2(obj) & F2LIGHT)
+        hide = false;
+    return hide;
+}
+
 const char *
 mfn_ontime(MFUNARGS)
 {
@@ -721,6 +736,8 @@ mfn_ontime(MFUNARGS)
         ABORT_MPI("ONTIME", tp_noperm_mesg);
     if (Typeof(obj) != TYPE_PLAYER)
         obj = OWNER(obj);
+    if (mpi_who_hidden(obj, perms))
+        return "-1";
     d = least_idle_player_descr(obj);
     if (!d)
         return "-1";
@@ -742,6 +759,8 @@ mfn_idle(MFUNARGS)
         return "-1";
     if (Typeof(obj) != TYPE_PLAYER)
         obj = OWNER(obj);
+    if (mpi_who_hidden(obj, perms))
+        return "-1";
     d = least_idle_player_descr(obj);
     if (!d)
         return "-1";
@@ -1072,6 +1091,10 @@ mfn_div(MFUNARGS)
         k = atoi(argv[j]);
         if (!k) {
             i = 0;
+        } else if (k == -1) {
+            /* INT_MIN / -1 traps with SIGFPE, which shut the server
+             * down; negate in unsigned arithmetic, which wraps */
+            i = (int) (0u - (unsigned) i);
         } else {
             i /= k;
         }
@@ -1088,8 +1111,8 @@ mfn_mod(MFUNARGS)
 
     for (j = 1; j < argc; j++) {
         k = atoi(argv[j]);
-        if (!k) {
-            i = 0;
+        if (!k || k == -1) {
+            i = 0;              /* x % -1 is 0; INT_MIN % -1 traps */
         } else {
             i %= k;
         }
@@ -1384,6 +1407,8 @@ mfn_ftime(MFUNARGS)
         lt += get_tz_offset();
     }
     tm = localtime(&lt);
+    if (!tm)                    /* a year that doesn't fit: NULL */
+        ABORT_MPI("FTIME", "Time out of range.");
     format_time(buf, BUFFER_LEN - 1, argv[0], tm);
     return buf;
 }
@@ -1559,9 +1584,14 @@ mfn_convsecs(MFUNARGS)
 {
     time_t lt;
 
+    const char *ct;
+
     lt = atol(argv[0]);
-    sprintf(buf, "%s", ctime(&lt));
-    buf[strlen(buf) - 1] = '\0';
+    if (!(ct = ctime(&lt)))     /* NULL past year 9999, or negative on MSVC */
+        ABORT_MPI("CONVSECS", "Time out of range.");
+    snprintf(buf, BUFFER_LEN, "%s", ct);
+    if (*buf)
+        buf[strlen(buf) - 1] = '\0';
     return buf;
 }
 
@@ -1791,6 +1821,13 @@ mfn_telldescr(MFUNARGS)
     if (!pdescrp(obj))
         ABORT_MPI("TELLDESCR", "Invalid descriptor.");
     if (obj == PERMDENIED)
+        ABORT_MPI("TELLDESCR", tp_noperm_mesg);
+    /* Any descriptor number used to be accepted, so MPI in a room
+     * description could send unprefixed fake system messages to any
+     * connection, login screens included. Only the connection that
+     * triggered the MPI may be addressed, unless the MPI runs with
+     * mage permissions. -Maple */
+    if (obj != descr && !Mageperms(perms))
         ABORT_MPI("TELLDESCR", tp_noperm_mesg);
     if ((mesgtyp & MPI_ISLISTENER) && (Typeof(what) != TYPE_ROOM))
         ABORT_MPI("TELLDESCR", tp_noperm_mesg);

@@ -892,7 +892,9 @@ _do_unlink(int descr, dbref player, const char *name, int quiet)
             } else {
                 switch (Typeof(exit)) {
                     case TYPE_EXIT:
-                        if (DBFETCH(exit)->sp.exit.ndest != 0) {
+                        /* no refund for an unpaid autolink to NIL */
+                        if (DBFETCH(exit)->sp.exit.ndest != 0
+                            && !(DBFETCH(exit)->sp.exit.ndest == 1 && DBFETCH(exit)->sp.exit.dest[0] == NIL)) {
                             DBFETCH(OWNER(exit))->sp.player.pennies += tp_link_cost;
                             DBDIRTY(OWNER(exit));
                         }
@@ -1251,6 +1253,7 @@ do_mush_set(int descr, dbref player, char *name, char *setting, char *command)
 
     if (Prop_SysPerms(thing, prop)) {
         anotify_nolisten2(player, CFAIL "That property is already used as a system property.");
+        return;                 /* it warned and then went ahead anyway */
     }
 
     if (!(*setting)) {
@@ -1340,6 +1343,8 @@ do_set(int descr, dbref player, const char *name, const char *flag)
 
         if (Prop_SysPerms(thing, type)) {
             anotify_nolisten2(player, CFAIL "That property is already used as a system property.");
+            delete[]x;
+            return;             /* it warned and then went ahead anyway */
         }
 
         if (!WizHidden(OWNER(player)) && Prop_Hidden(type)) {
@@ -1669,6 +1674,7 @@ do_propset(int descr, dbref player, const char *name, const char *prop)
 
     if (Prop_SysPerms(thing, pname)) {
         anotify_nolisten2(player, CFAIL "That property is already used as a system property.");
+        return;                 /* it warned and then went ahead anyway */
     }
 
     if (!WizHidden(OWNER(player)) && Prop_Hidden(pname)) {
@@ -1929,6 +1935,12 @@ do_encoding(int descr, dbref player, const char *arg)
 {
 
     struct descriptor_data *d = descrdata_by_descr(descr);
+
+    /* a forced puppet or a program has no connection of its own */
+    if (!d) {
+        anotify(player, CFAIL "No connection to set an encoding for.");
+        return;
+    }
 
     if (!arg || arg[0] == '\0') {
         anotify(player, CINFO "Current character encoding:");

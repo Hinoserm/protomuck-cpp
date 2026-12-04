@@ -107,7 +107,6 @@ find_registered_obj(dbref player, const char *name)
 {
     dbref match;
     const char *p;
-    char buf[BUFFER_LEN];
     PropPtr ptr;
 #ifdef HIDDEN_REG
     dbref tmp;
@@ -120,14 +119,11 @@ find_registered_obj(dbref player, const char *name)
     if (!*p)
         return (NOTHING);
 #ifdef HIDDEN_REG
-    sprintf(buf, "@reg/%s", p);
-    ptr = regenvprop(&player, buf, 0);;
+    ptr = regenvprop(&player, (std::string("@reg/") + p).c_str(), 0);
     if (!ptr) {
         player = tmp;
-        *buf = '\0';
 #endif
-        sprintf(buf, "_reg/%s", p);
-        ptr = regenvprop(&player, buf, 0);
+        ptr = regenvprop(&player, (std::string("_reg/") + p).c_str(), 0);
         if (!ptr)
             return NOTHING;
 #ifdef HIDDEN_REG

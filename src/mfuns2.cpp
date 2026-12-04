@@ -11,6 +11,7 @@
 #include "interp.h"
 #include "interface.h"
 #include "msgparse.h"
+#include <vector>
 
 
 
@@ -422,9 +423,9 @@ mfn_fullname(MFUNARGS)
 
 
 int
-countlitems(char *list, char *sep)
+countlitems(const char *list, const char *sep)
 {
-    char *ptr;
+    const char *ptr;
     int seplen;
     int count = 1;
 
@@ -474,12 +475,34 @@ getlitem(char *buf, char *list, char *sep, int line)
 }
 
 
+/* Split a list into items in one pass. getlitem() rescans from the
+ * start for every item, so walking a 32K-item list item by item was
+ * about a billion comparisons per call. Item k (1-based) is items[k-1];
+ * an index past the end is an empty item, as getlitem() gives for a
+ * trailing separator. -Maple */
+static void
+split_litems(const char *list, const char *sep, std::vector<std::pair<const char *, size_t>> &items)
+{
+    size_t seplen = strlen(sep);
+    const char *p = list;
+
+    items.clear();
+    while (*p) {
+        const char *q = strstr(p, sep);
+
+        if (!q) {
+            items.push_back({p, strlen(p)});
+            break;
+        }
+        items.push_back({p, (size_t) (q - p)});
+        p = q + seplen;
+    }
+}
+
 const char *
 mfn_sublist(MFUNARGS)
 {
-    char *ptr;
-    char sepbuf[BUFFER_LEN];
-    char buf2[BUFFER_LEN];
+    const char *sep = "\r";
     int count = 1;
     int which;
     int end;
@@ -494,14 +517,13 @@ mfn_sublist(MFUNARGS)
         return buf;
     }
 
-    strcpy(sepbuf, "\r");
     if (argc > 3) {
         if (!*argv[3])
             ABORT_MPI("SUBLIST", "Can't use null seperator string.");
-        strcpy(sepbuf, argv[3]);
+        sep = argv[3];
     }
 
-    count = countlitems(argv[0], sepbuf); /* count of items in list */
+    count = countlitems(argv[0], sep); /* count of items in list */
 
     if (which == 0)
         return "";
@@ -531,17 +553,23 @@ mfn_sublist(MFUNARGS)
         incr = -1;
     }
 
-    *buf = '\0';
+    /* One split, and appends to a std::string instead of strcat from
+     * the start each time (both were quadratic on long lists). */
+    std::vector<std::pair<const char *, size_t>> items;
+    std::string out;
+
+    split_litems(argv[0], sep, items);
     pflag = 0;
     for (i = which; ((i <= end) && (incr == 1)) || ((i >= end) && (incr == -1)); i += incr) {
         if (pflag) {
-            strcat(buf, sepbuf);
+            out += sep;
         } else {
             pflag++;
         }
-        ptr = getlitem(buf2, argv[0], sepbuf, i);
-        strcat(buf, ptr);
+        if (i >= 1 && (size_t) i <= items.size())
+            out.append(items[i - 1].first, items[i - 1].second);
     }
+    strcpyn(buf, BUFFER_LEN, out.c_str());
     return buf;
 }
 
@@ -702,7 +730,7 @@ mfn_fold(MFUNARGS)
         }
         strcpy(tmp2, ptr);
         strcpy(tmp, buf);
-        MesgParse(argv[3], buf);
+        ptr = MesgParse(argv[3], buf);
         CHECKRETURN(ptr, "FOLD", "arg 4");
         ptr = ptr2;
         if (!(--iter_limit))
@@ -840,7 +868,11 @@ mfn_filter(MFUNARGS)
         strcpy(sepbuf, sepin);
     }
     seplen = strlen(sepin);
-    *buf = '\0';
+    /* The output separator is independent of the input one, so the
+     * result can outgrow buf; it is built as a std::string, capped at
+     * what buf can take back. */
+    std::string out;
+
     ptr = dptr;
     while (*ptr) {
         for (ptr2 = ptr; *ptr2 && strncmp(ptr2, sepin, seplen); ptr2++) ;
@@ -852,15 +884,20 @@ mfn_filter(MFUNARGS)
         dptr = MesgParse(argv[2], buf2);
         CHECKRETURN(dptr, "FILTER", "arg 3");
         if (truestr(buf2)) {
-            if (*buf)
-                strcat(buf, sepbuf);
-            strcat(buf, ptr);
+            size_t need = strlen(ptr) + (out.empty() ? 0 : strlen(sepbuf));
+
+            if (out.size() + need >= BUFFER_LEN)
+                ABORT_MPI("FILTER", "Max string length exceeded.");
+            if (!out.empty())
+                out += sepbuf;
+            out += ptr;
         }
         ptr = ptr2;
         if (!(--iter_limit))
             ABORT_MPI("FILTER", "Iteration limit exceeded");
     }
     free_top_mvar();
+    memcpy(buf, out.c_str(), out.size() + 1);   /* fits: checked above */
     return buf;
 }
 
@@ -1720,10 +1757,20 @@ mfn_commas(MFUNARGS)
             ABORT_MPI("COMMAS", "Too many variables already defined.");
     }
 
+    std::vector<std::pair<const char *, size_t>> items;
+
+    split_litems(listbuf, "\r", items);
     *buf = '\0';
     out = buf;
     for (i = 1; i <= count; i++) {
-        ptr = getlitem(buf2, listbuf, "\r", i);
+        /* one split above instead of rescanning for every item */
+        if ((size_t) i <= items.size()) {
+            memcpy(buf2, items[i - 1].first, items[i - 1].second);
+            buf2[items[i - 1].second] = '\0';
+        } else {
+            buf2[0] = '\0';
+        }
+        ptr = buf2;
         if (argc > 2) {
             strcpy(tmp, ptr);
             ptr = MesgParse(argv[3], buf2);
@@ -1797,6 +1844,10 @@ mfn_dirprops(MFUNARGS)
     fetchprops(obj);
 #endif
 
+    /* only the child's own name was checked, so {dirprops:@} listed
+     * what is inside hidden '@' directories */
+    if (Prop_Hidden(argv[0]) && !Archperms(perms))
+        ABORT_MPI("DIRPROPS", tp_noperm_mesg);
     propadr = first_prop(obj, argv[0], &pptr, propname);
     while ((propadr) && *propname) {
         if ((!Prop_Hidden(propname) && !(PropFlags(propadr) & PROP_SYSPERMS))
@@ -1837,8 +1888,13 @@ mfn_showlist(MFUNARGS)
     if (Prop_Hidden(argv[0]) && !Archperms(perms))
         ABORT_MPI("SHOWLIST", tp_noperm_mesg);
     while ((lines < MAX_MFUN_LIST_LEN) && (!lines || (m && *m))) {
-        sprintf(buf, "%s#/%d", argv[0], ++lines);
-        m = safegetprop_strict(player, obj, perms, buf);
+        /* std::string: argv[0] can fill buf on its own, with no room
+         * left for the "#/N" suffix. */
+        std::string name(argv[0]);
+
+        name += "#/";
+        name += std::to_string(++lines);
+        m = safegetprop_strict(player, obj, perms, name.c_str());
         if (m && *m) {
             notify_nolisten(player, m, 1);
         }
@@ -1851,65 +1907,69 @@ const char *
 mfn_attr(MFUNARGS)
 {
     int i;
-    int exlen;
+    std::string out;
 
-    buf[0] = '\0';
     for (i = 0; i < argc - 1; i++) {
         if (!string_compare(argv[i], "reset")) {
-            strcat(buf, ANSI_RESET);
+            out += ANSI_RESET;
         } else if (!string_compare(argv[i], "bold")) {
-            strcat(buf, ANSI_BOLD);
+            out += ANSI_BOLD;
         } else if (!string_compare(argv[i], "dim")) {
-            strcat(buf, ANSI_DIM);
+            out += ANSI_DIM;
         } else if (!string_compare(argv[i], "uline")
                    || !string_compare(argv[i], "underline")) {
-            strcat(buf, ANSI_UNDERLINE);
+            out += ANSI_UNDERLINE;
         } else if (!string_compare(argv[i], "flash")) {
-            strcat(buf, ANSI_FLASH);
+            out += ANSI_FLASH;
         } else if (!string_compare(argv[i], "reverse")) {
-            strcat(buf, ANSI_REVERSE);
+            out += ANSI_REVERSE;
 
         } else if (!string_compare(argv[i], "black")) {
-            strcat(buf, ANSI_FG_BLACK);
+            out += ANSI_FG_BLACK;
         } else if (!string_compare(argv[i], "red")) {
-            strcat(buf, ANSI_FG_RED);
+            out += ANSI_FG_RED;
         } else if (!string_compare(argv[i], "yellow")) {
-            strcat(buf, ANSI_FG_YELLOW);
+            out += ANSI_FG_YELLOW;
         } else if (!string_compare(argv[i], "green")) {
-            strcat(buf, ANSI_FG_GREEN);
+            out += ANSI_FG_GREEN;
         } else if (!string_compare(argv[i], "cyan")) {
-            strcat(buf, ANSI_FG_CYAN);
+            out += ANSI_FG_CYAN;
         } else if (!string_compare(argv[i], "blue")) {
-            strcat(buf, ANSI_FG_BLUE);
+            out += ANSI_FG_BLUE;
         } else if (!string_compare(argv[i], "magenta")) {
-            strcat(buf, ANSI_FG_MAGENTA);
+            out += ANSI_FG_MAGENTA;
         } else if (!string_compare(argv[i], "white")) {
-            strcat(buf, ANSI_FG_WHITE);
+            out += ANSI_FG_WHITE;
 
         } else if (!string_compare(argv[i], "bg_black")) {
-            strcat(buf, ANSI_BG_BLACK);
+            out += ANSI_BG_BLACK;
         } else if (!string_compare(argv[i], "bg_red")) {
-            strcat(buf, ANSI_BG_RED);
+            out += ANSI_BG_RED;
         } else if (!string_compare(argv[i], "bg_yellow")) {
-            strcat(buf, ANSI_BG_YELLOW);
+            out += ANSI_BG_YELLOW;
         } else if (!string_compare(argv[i], "bg_green")) {
-            strcat(buf, ANSI_BG_GREEN);
+            out += ANSI_BG_GREEN;
         } else if (!string_compare(argv[i], "bg_cyan")) {
-            strcat(buf, ANSI_BG_CYAN);
+            out += ANSI_BG_CYAN;
         } else if (!string_compare(argv[i], "bg_blue")) {
-            strcat(buf, ANSI_BG_BLUE);
+            out += ANSI_BG_BLUE;
         } else if (!string_compare(argv[i], "bg_magenta")) {
-            strcat(buf, ANSI_BG_MAGENTA);
+            out += ANSI_BG_MAGENTA;
         } else if (!string_compare(argv[i], "bg_white")) {
-            strcat(buf, ANSI_BG_WHITE);
+            out += ANSI_BG_WHITE;
         } else {
             ABORT_MPI("ATTR",
                       "Unrecognized ansi tag.  Try one of reset, bold, dim, underline, reverse, black, red, yellow, green, cyan, blue, magenta, white, bg_black, bg_red, bg_yellow, bg_green, bg_cyan, bg_blue, bg_magenta, or bg_white.");
         }
     }
-    exlen = strlen(buf) + strlen(ANSI_RESET) + 1;
-    strncat(buf, argv[argc - 1], (sizeof(buf) - exlen));
-    strcat(buf, ANSI_RESET);
+    /* Built as a std::string; the text is cut so the closing reset
+     * still fits in buf. At most 8 short tags precede it (ATTR takes
+     * 9 args), so room cannot underflow. */
+    size_t room = BUFFER_LEN - 1 - out.size() - strlen(ANSI_RESET);
+
+    out.append(argv[argc - 1], strnlen(argv[argc - 1], room));
+    out += ANSI_RESET;
+    strcpyn(buf, BUFFER_LEN, out.c_str());
     return buf;
 }
 
@@ -1926,9 +1986,10 @@ mfn_escape(MFUNARGS)
     *out++ = '`';
     while (*in && !done) {
         switch (*in) {
+            /* Leave room for the closing backtick and the NUL. */
             case '\\':
             case '`':
-                if (out - buf >= BUFFER_LEN - 2) {
+                if (out - buf >= BUFFER_LEN - 4) {
                     done = 1;
                     break;
                 }
@@ -1937,7 +1998,7 @@ mfn_escape(MFUNARGS)
                 break;
 
             default:
-                if (out - buf >= BUFFER_LEN - 1) {
+                if (out - buf >= BUFFER_LEN - 3) {
                     done = 1;
                     break;
                 }

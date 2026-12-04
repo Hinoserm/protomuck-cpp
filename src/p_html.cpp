@@ -11,62 +11,46 @@
 #include "strutils.h"
 #include "interp.h"
 #include "cgi.h"
-char *
-p_commandtext(dbref player, char *command, char *text)
+/* The Pueblo tags are built as std::string: each argument can be nearly
+ * BUFFER_LEN on its own, so there is no fixed buffer to size. The prims
+ * clamp to BUFFER_LEN - 1 before pushing. */
+static std::string
+p_commandtext(dbref player, const char *command, const char *text)
 {
-    static char buf[BUFFER_LEN];
-
-    strcpy(buf, "");
-    if (FLAG2(player) & F2PUEBLO) {
-        sprintf(buf, "<a xch_cmd=\"%s\">%s</a>", command, text);
-    }
-    return (buf);
+    if (!(FLAG2(player) & F2PUEBLO))
+        return std::string();
+    return std::string("<a xch_cmd=\"") + command + "\">" + text + "</a>";
 }
 
-char *
-p_playmidi(dbref player, char *musicurl, char *volume)
+static std::string
+p_playmidi(dbref player, const char *musicurl, long long volume)
 {
-    static char buf[BUFFER_LEN];
-
-    strcpy(buf, "");
-    if (FLAG2(player) & F2PUEBLO) {
-        sprintf(buf, "<img xch_sound=play href=\"%s\" xch_volume=%s>", musicurl, volume);
-    }
-    return (buf);
+    if (!(FLAG2(player) & F2PUEBLO))
+        return std::string();
+    return std::string("<img xch_sound=play href=\"") + musicurl
+        + "\" xch_volume=" + std::to_string(volume) + ">";
 }
 
-char *
+static std::string
 p_stopmidi(dbref player)
 {
-    static char buf[BUFFER_LEN];
-
-    strcpy(buf, "");
-    if (FLAG2(player) & F2PUEBLO) {
-        sprintf(buf, "<img xch_sound=stop device=midi>");
-    }
-    return (buf);
+    if (!(FLAG2(player) & F2PUEBLO))
+        return std::string();
+    return "<img xch_sound=stop device=midi>";
 }
 
 void
 prim_stopmidi(PRIM_PROTOTYPE)
 {
-    char buf[BUFFER_LEN];
-
     if (!valid_object(&oper[0]))
         abort_interp("Invalid object argument.");
     CHECKOFLOW(1);
-    strcpy(buf, p_stopmidi(oper[0].data.objref));
-
-    PushString(buf);
+    push(arg, top, p_stopmidi(oper[0].data.objref));
 }
 
 void
 prim_playmidi(PRIM_PROTOTYPE)
 {
-    char buf[BUFFER_LEN];
-    char buf2[BUFFER_LEN];
-    char buf3[5];
-
     if (oper[0].type != PROG_INTEGER)
         abort_interp("Integer value expected (3)");
     if (oper[1].type != PROG_STRING)
@@ -74,31 +58,29 @@ prim_playmidi(PRIM_PROTOTYPE)
     if (!valid_object(&oper[2]))
         abort_interp("Invalid object argument (1)");
     CHECKOFLOW(1);
-    strcpy(buf2, oper[1].data.string->data.c_str());
-    sprintf(buf3, "%lld", (long long) oper[0].data.number);
-    strcpy(buf, p_playmidi(oper[2].data.objref, buf2, buf3));
-
-    PushString(buf);
+    /* an empty MUF string is a NULL data.string */
+    std::string s = p_playmidi(oper[2].data.objref, DoNullInd(oper[1].data.string),
+                               (long long) oper[0].data.number);
+    if (s.size() > (size_t) BUFFER_LEN - 1)
+        s.resize(BUFFER_LEN - 1);
+    push(arg, top, std::move(s));
 }
 
 void
 prim_commandtext(PRIM_PROTOTYPE)
 {
-    char buf[BUFFER_LEN];
-    char buf2[BUFFER_LEN];
-    char buf3[BUFFER_LEN];
-
     if (oper[0].type != PROG_STRING)
         abort_interp("String argument expected (3)");
     if (oper[1].type != PROG_STRING)
         abort_interp("String argument expected (2)");
     if (!valid_object(&oper[2]))
         abort_interp("Invalid object reference (1)");
-    strcpy(buf2, oper[1].data.string->data.c_str());
-    strcpy(buf3, oper[0].data.string->data.c_str());
-    strcpy(buf, p_commandtext(oper[2].data.objref, buf2, buf3));
-
-    PushString(buf);
+    /* an empty MUF string is a NULL data.string */
+    std::string s = p_commandtext(oper[2].data.objref, DoNullInd(oper[1].data.string),
+                                  DoNullInd(oper[0].data.string));
+    if (s.size() > (size_t) BUFFER_LEN - 1)
+        s.resize(BUFFER_LEN - 1);
+    push(arg, top, std::move(s));
 }
 
 void

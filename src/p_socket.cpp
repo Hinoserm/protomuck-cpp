@@ -258,7 +258,7 @@ handle_ssl_error(struct muf_socket *mufSock, int *IOreturn)
    which TLS 1.3 triggers routinely via post-handshake session tickets.
    On a would-block condition we return with *readme == 0, which is what
    the callers already treat as "nothing read this pass". */
-void
+static void
 ssl_read_loop(struct muf_socket *mufSock, int *readme, char *mystring)
 {
     *readme = SSL_read(mufSock->ssl_session, mystring, 1);
@@ -270,10 +270,11 @@ ssl_read_loop(struct muf_socket *mufSock, int *readme, char *mystring)
     }
 }
 
-void
-ssl_write_loop(struct muf_socket *mufSock, int *result, char *buf)
+static void
+ssl_write_loop(struct muf_socket *mufSock, int *result, const char *buf, size_t len)
 {
-    *result = SSL_write(mufSock->ssl_session, buf, strlen(buf));
+    /* len is at most BUFFER_LEN + 1, so the int cast is safe */
+    *result = SSL_write(mufSock->ssl_session, buf, (int) len);
     if (*result <= 0) {
         if (!handle_ssl_error(mufSock, result)) {
             /* Would block: the write did not go out. */
@@ -288,7 +289,6 @@ void
 prim_socksend(PRIM_PROTOTYPE)
 {
     int result;
-    char buf[BUFFER_LEN];
 
     /* socket string<message> */
 
@@ -298,6 +298,9 @@ prim_socksend(PRIM_PROTOTYPE)
         abort_interp("Socket argument expected!");
     if (oper[1].data.sock->listening)
         abort_interp("SOCKSEND does not accept listening sockets.");
+    if (oper[1].data.sock->is_player)
+        /* the connection now belongs to a player's descriptor */
+        abort_interp("That socket has been handed to a descriptor.");
     if (!oper[0].data.string)
         abort_interp("Cannot send empty strings.");
 
@@ -323,18 +326,20 @@ prim_socksend(PRIM_PROTOTYPE)
         fcntl(oper[1].data.sock->socknum, F_SETFL, 0);
 #endif
 
-        if (oper[1].data.sock->rawmode)
-            strcpy(buf, oper[0].data.string->data.c_str());
-        else
-            sprintf(buf, "%s\n", oper[0].data.string->data.c_str());
+        /* std::string: the added "\n" used to take a full-length string
+         * one past a BUFFER_LEN buffer. Built from c_str() so it still
+         * stops at an embedded NUL, as the old strcpy/strlen did. */
+        std::string out = oper[0].data.string->data.c_str();
+        if (!oper[1].data.sock->rawmode)
+            out += '\n';
 
 
 #if defined(SSL_SOCKETS) && defined(USE_SSL)
         if (oper[1].data.sock->ssl_session) {
-            ssl_write_loop(oper[1].data.sock, &result, buf);
+            ssl_write_loop(oper[1].data.sock, &result, out.data(), out.size());
         } else
 #endif
-            result = writesocket(oper[1].data.sock->socknum, buf, strlen(buf));
+            result = writesocket(oper[1].data.sock->socknum, out.data(), out.size());
 
         if (tp_log_sockets)
             log2filetime("logs/sockets", "#%d by %s SOCKSEND:  %d\n", program, unparse_object(PSafe, PSafe), oper[1].data.sock->socknum);
@@ -350,15 +355,12 @@ prim_socksend(PRIM_PROTOTYPE)
 void
 prim_nbsockrecv(PRIM_PROTOTYPE)
 {
-    char *bigbuf, *bufpoint;
-    char *mystring;
     int gotmessage = 0;
     int readme = 0;
     int conRead = 1;            /* bool to detect dropped connections */
     int sockval = 0;
     fd_set reads;
     struct timeval t_val;
-    int charCount = 0;
     int ssl_buffer = 0;
     char buf[BUFFER_LEN];
 
@@ -366,6 +368,9 @@ prim_nbsockrecv(PRIM_PROTOTYPE)
         abort_interp("Socket argument expected!");
     if (oper[0].data.sock->listening)
         abort_interp("NBSOCKRECV does not work with Listening SOCKETS.");
+    if (oper[0].data.sock->is_player)
+        /* the connection now belongs to a player's descriptor */
+        abort_interp("That socket has been handed to a descriptor.");
 
 #if defined(SSL_SOCKETS) && defined(USE_SSL)
     if ((oper[0].data.sock->ssl_session))
@@ -398,16 +403,13 @@ prim_nbsockrecv(PRIM_PROTOTYPE)
         PushInt(readme);
         PushString(buf);
     } else {
-        mystring = new char[3];
-        bigbuf = new char[BUFFER_LEN];
-
-        memset(bigbuf, '\0', BUFFER_LEN); /* clear buffer out */
-        bufpoint = bigbuf;
+        /* The line is a std::string and mystring a local, so nothing
+         * can overrun and nothing leaks when CHECKOFLOW aborts. */
+        char mystring[3] = "";
+        std::string line;
 
         t_val.tv_sec = 0;
         t_val.tv_usec = 0;
-
-        *mystring = '\0';
 
         FD_ZERO(&reads);
         FD_SET(oper[0].data.sock->socknum, &reads);
@@ -423,13 +425,13 @@ prim_nbsockrecv(PRIM_PROTOTYPE)
                 readme = readsocket(oper[0].data.sock->socknum, mystring, 1);
 
             conRead = readme;
-            while (readme > 0 && charCount < BUFFER_LEN) {
+            /* The size limit is now a per-call read budget, not buffer protection. */
+            while (readme > 0 && line.size() < (size_t) BUFFER_LEN - 1) {
                 if ((*mystring == '\0') || (((*mystring == '\n') || (*mystring == '\r'))))
                     break;
                 gotmessage = 1; /* indicates the socket sent -something- */
-                ++charCount;
                 /* if (isascii(*mystring)) -- Commented this out to test 8-bit support on the stack -Hinoserm */
-                *bufpoint++ = *mystring;
+                line.push_back(*mystring);
 #if defined(SSL_SOCKETS) && defined(USE_SSL)
                 if (oper[0].data.sock->ssl_session)
                     ssl_read_loop(oper[0].data.sock, &readme, mystring);
@@ -439,13 +441,18 @@ prim_nbsockrecv(PRIM_PROTOTYPE)
             }
             if (*mystring == '\n' && oper[0].data.sock->usequeue) {
                 gotmessage = 1; /* needed to catch enter presses for sockqueue */
-                if (charCount == 0)
-                    charCount = 1;
-                bigbuf[0] = '\n';
+                if (line.empty())
+                    line = "\n";
+                else
+                    line[0] = '\n';
             }
             if (gotmessage && oper[0].data.sock->usequeue) { /* special handling */
-                char *p, *pend, *q, *qend;
+                char *p, *pend;
                 struct muf_socket *theSock = oper[0].data.sock;
+                /* line is reassigned below, so walk a snapshot of it */
+                const std::string in = std::move(line);
+
+                line.clear();
 
                 if (!theSock->raw_input) { /* No Queue. Allocate one. */
                     theSock->raw_input = new char[BUFFER_LEN];
@@ -455,18 +462,18 @@ prim_nbsockrecv(PRIM_PROTOTYPE)
                 p = theSock->raw_input_at;
                 pend = theSock->raw_input + BUFFER_LEN - 1;
                 gotmessage = 0; /* now it determines if we send or not. */
-                for (q = bigbuf, qend = bigbuf + charCount; q < qend; ++q) {
+                for (const char *q = in.data(), *qend = q + in.size(); q < qend; ++q) {
                     if (*q == '\n' || *q == '\r' || p == pend) { /* EOL, or full */
                         *p = '\0';
                         if (p > theSock->raw_input) /* have string */
-                            strcpy(bigbuf, theSock->raw_input);
+                            line.assign(theSock->raw_input);
                         else    /* empty string */
-                            strcpy(bigbuf, "");
+                            line.clear();
                         delete[]theSock->raw_input;
                         theSock->raw_input = NULL;
                         theSock->raw_input_at = NULL;
                         p = NULL;
-                        gotmessage = 1; /* to prevent clearing bigbuf later */
+                        gotmessage = 1; /* to prevent clearing line later */
                         break;
                     } else if (p < pend && theSock->usesmartqueue) { /* && isascii(*q) used to be in here -Hinoserm */
                         if (*q == '\t') /* tab */
@@ -484,7 +491,7 @@ prim_nbsockrecv(PRIM_PROTOTYPE)
                 if (p > theSock->raw_input)
                     theSock->raw_input_at = p;
                 if (!gotmessage)
-                    strcpy(bigbuf, "");
+                    line.clear();
             }                   /* if usequeues */
         }                       /* if FD_ISSET */
         if (gotmessage) {       /* update */
@@ -498,9 +505,7 @@ prim_nbsockrecv(PRIM_PROTOTYPE)
 
         CHECKOFLOW(2);
         PushInt(conRead);
-        PushString(bigbuf);
-        delete[]mystring;
-        delete[]bigbuf;
+        push(arg, top, std::move(line));
     }
 }
 
@@ -1535,8 +1540,13 @@ prim_socket_setuser(PRIM_PROTOTYPE)
         log2filetime(CONNECT_LOG,
                      "SOCKET_SETUSER: %2d %s %s(%s) %s P#%d\n",
                      theSock->socknum, unparse_object(ref, ref), theSock->hostname, theSock->username, host_as_hex(theSock->host), theSock->port);
-    if (result)
+    if (result) {
         theSock->is_player = 1;
+        /* The descriptor layer owns the fd now. Left in socket_list,
+         * the program kept getting READ events for it and could read
+         * and write the player's connection. */
+        remove_socket_from_queue(theSock);
+    }
     PushInt(result);
 }
 
@@ -1583,6 +1593,11 @@ prim_socktodescr(PRIM_PROTOTYPE)
     if (tp_log_sockets)
         log2filetime("logs/sockets", "#%d by %s SOCKTODESCR: %d", program, unparse_object(PSafe, PSafe), theSock->socknum);
     theSock->is_player = -1;
+    /* Stop MUF events for the fd, and remember which descriptor it
+     * became: the fd number alone can be reused by an unrelated
+     * connection once this one closes. */
+    theSock->handoff_descr = d->descriptor;
+    remove_socket_from_queue(theSock);
     PushInt(d->descriptor);
 }
 
@@ -1634,14 +1649,27 @@ prim_set_sockopt(PRIM_PROTOTYPE)
     PushInt(result);
 }
 
+/* Entries 0 .. udp_count-1 are in use. These loops used to run to
+ * udp_count+1 and shift from [j + 1], reading udp_sockets[34] (one past
+ * the array) with 32 ports open, and could "close" whatever stale
+ * entry sat past the end. */
+static void
+udp_remove_entry(int i)
+{
+    int j;
+
+    for (j = i; j < udp_count - 1; j++)
+        udp_sockets[j] = udp_sockets[j + 1];
+    udp_count--;
+    memset(&udp_sockets[udp_count], 0, sizeof(udp_sockets[udp_count]));
+}
+
 void
 muf_udp_clean_byport(int portnum)
 {
-    int i, j, x;
+    int i = 0;
 
-    i = 0;
-    x = udp_count + 1;
-    while (i <= x)
+    while (i < udp_count)
         if (udp_sockets[i].portnum == portnum) {
             if (tp_log_sockets)
                 log2filetime("logs/sockets", "UDPCLOSE: entry %d, port %d, descr %d\n", i, udp_sockets[i].portnum, udp_sockets[i].socket);
@@ -1649,12 +1677,7 @@ muf_udp_clean_byport(int portnum)
 #ifdef IPV6
             close(udp_sockets[i].socket6);
 #endif
-            udp_count--;
-            j = i;
-            while (j <= x) {
-                udp_sockets[j] = udp_sockets[j + 1];
-                j++;
-            }
+            udp_remove_entry(i);
         } else
             i++;
 }
@@ -1662,24 +1685,17 @@ muf_udp_clean_byport(int portnum)
 void
 udp_socket_clean(struct frame *fr)
 {
-    int i, j, x;
+    int i = 0;
 
-    i = 0;
-    x = udp_count + 1;
-    while (i <= x)
+    while (i < udp_count)
         if (udp_sockets[i].fr == fr) {
             if (tp_log_sockets)
                 log2filetime("logs/sockets", "UDP.socket_clean: entry %d, port %d, descr %d\n", i, udp_sockets[i].portnum, udp_sockets[i].socket);
-            udp_count--;
             closesocket(udp_sockets[i].socket);
 #ifdef IPV6
             closesocket(udp_sockets[i].socket6);
 #endif
-            j = i;
-            while (j <= x) {
-                udp_sockets[j] = udp_sockets[j + 1];
-                j++;
-            }
+            udp_remove_entry(i);
         } else
             i++;
 }
@@ -1690,7 +1706,7 @@ muf_udp_portinuse(int portnum)
 {
     int i;
 
-    for (i = 0; i <= udp_count + 1; ++i)
+    for (i = 0; i < udp_count; ++i)
         if (udp_sockets[i].portnum == portnum)
             return 1;
     return 0;

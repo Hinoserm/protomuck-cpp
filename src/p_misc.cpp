@@ -1131,7 +1131,7 @@ prim_onevent(PRIM_PROTOTYPE)
     if (program != oper[1].data.addr->progref)
         abort_interp("Destination address outside current program. (1)");
     if ((e = muf_interrupt_find(fr, oper[2].data.string->data.c_str()))) {
-        delete e->event;
+        delete[] e->event;      /* alloc_string uses new[] */
     } else {
         e = new muf_interrupt;
         e->id = alloc_string(oper[2].data.string->data.c_str());

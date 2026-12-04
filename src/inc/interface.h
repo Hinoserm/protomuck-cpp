@@ -203,8 +203,8 @@ struct descriptor_data {
 
 
 extern int maxd;
-extern char restart_message[BUFFER_LEN];
-extern char shutdown_message[BUFFER_LEN];
+extern std::string restart_message;
+extern std::string shutdown_message;
 extern bool db_conversion_flag;
 extern bool db_decompression_flag;
 extern bool db_hash_convert;
@@ -308,7 +308,9 @@ extern void announce_login(struct descriptor_data *d);
 extern void descr_mark_active(struct descriptor_data *d);
 /* queue a websocket sideband packet ("<cmd>\0<data JSON>") on the
  * descriptor's input queue, flagged so it is dispatched, not parsed */
-extern void queue_sideband_input(struct descriptor_data *d, const char *buf,
+/* bytes of input one connection may have waiting (see queue_sideband_input) */
+#define MAX_QUEUED_INPUT_BYTES (4L * 1024 * 1024)
+extern bool queue_sideband_input(struct descriptor_data *d, const char *buf,
                                  int len);
 extern void pdescr_logout(int c);
 extern void pdump_who_users(int c, char *user);

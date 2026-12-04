@@ -169,10 +169,21 @@ wmatch(char *wlist, char **s2)
     return result;
 }
 
+/* Each '*' retries the rest of the pattern at every later position,
+ * so "*a*a*a...*b" against a few thousand a's took exponential time and
+ * froze the server (examine wildcards, @find, prop locks, WHO). Count
+ * smatch calls per top-level match and give up (no match) past the
+ * budget. equalstr() resets the count. */
+#define SMATCH_MAX_CALLS 20000
+static long smatch_calls = 0;
+
 static int
 smatch(char *s1, char *s2)
 {
     char ch, *start = s2;
+
+    if (++smatch_calls > SMATCH_MAX_CALLS)
+        return 1;
 
     while (*s1) {
         switch (*s1) {
@@ -227,6 +238,11 @@ smatch(char *s1, char *s2)
                 if (!(end = estrchr(s1, ']', '\\'))) {
                     return 1;
                 }
+                /* a class never matches the end of the string: "[^]"
+                 * used to match the NUL and step past it, reading the
+                 * heap beyond the name (WHO [^][^]... probed it) */
+                if (!*s2)
+                    return 1;
                 *end = '\0';
                 tmpflg = cmatch(&s1[1], *s2++);
                 *end = ']';
@@ -276,6 +292,7 @@ equalstr(const char *pattern, const char *str)
     char *s2 = new char[strlen(str) + 1];
     int result;
 
+    smatch_calls = 0;
     result = smatch(strcpy(s1, pattern), strcpy(s2, str));
     delete[]s1;
     delete[]s2;

@@ -850,7 +850,9 @@ prim_strcut(PRIM_PROTOTYPE)
     size_t cut = (size_t) oper[0].data.number;
     struct shared_string *src = oper[1].data.string;
 
-    if ((int) cut > src->length()) {
+    /* (int) cut wrapped 2^32 to 0, and substr() past the end then threw
+     * std::out_of_range, which nothing catches: the server died */
+    if (cut > (size_t) src->length()) {
         src->links++;
         PushStrRaw(src);
         PushNullStr;
@@ -2241,12 +2243,10 @@ prim_ansi_midstr(PRIM_PROTOTYPE)
 void
 prim_textattr(PRIM_PROTOTYPE)
 {
-    int totallen;
     int done = 0;
     const char *ptr;
-    char *ptr2;
-    char buf[BUFFER_LEN];
-    char attr[BUFFER_LEN];
+    std::string out;
+    std::string attr;
 
     if (oper[1].type != PROG_STRING) {
         abort_interp("Non-string argument. (1)");
@@ -2256,11 +2256,9 @@ prim_textattr(PRIM_PROTOTYPE)
     }
 
     if (!oper[1].data.string || !oper[0].data.string) {
-        strcpy(buf, DoNullInd(oper[1].data.string));
+        out = DoNullInd(oper[1].data.string);
     } else {
-        *buf = '\0';
         ptr = oper[0].data.string->data.c_str();
-        ptr2 = attr;
         while (!done) {
             switch (*ptr) {
                 case ' ':{
@@ -2270,59 +2268,58 @@ prim_textattr(PRIM_PROTOTYPE)
 
                 case '\0':
                 case ',':{
-                    *ptr2++ = '\0';
-                    if (!string_compare(attr, "reset")) {
-                        strcat(buf, ANSI_RESET);
-                    } else if (!string_compare(attr, "bold")) {
-                        strcat(buf, ANSI_BOLD);
-                    } else if (!string_compare(attr, "dim")) {
-                        strcat(buf, ANSI_DIM);
-                    } else if (!string_compare(attr, "uline") || !string_compare(attr, "underline")) {
-                        strcat(buf, ANSI_UNDERLINE);
-                    } else if (!string_compare(attr, "flash")) {
-                        strcat(buf, ANSI_FLASH);
-                    } else if (!string_compare(attr, "reverse")) {
-                        strcat(buf, ANSI_REVERSE);
+                    if (!string_compare(attr.c_str(), "reset")) {
+                        out += ANSI_RESET;
+                    } else if (!string_compare(attr.c_str(), "bold")) {
+                        out += ANSI_BOLD;
+                    } else if (!string_compare(attr.c_str(), "dim")) {
+                        out += ANSI_DIM;
+                    } else if (!string_compare(attr.c_str(), "uline") || !string_compare(attr.c_str(), "underline")) {
+                        out += ANSI_UNDERLINE;
+                    } else if (!string_compare(attr.c_str(), "flash")) {
+                        out += ANSI_FLASH;
+                    } else if (!string_compare(attr.c_str(), "reverse")) {
+                        out += ANSI_REVERSE;
 
-                    } else if (!string_compare(attr, "black")) {
-                        strcat(buf, ANSI_FG_BLACK);
-                    } else if (!string_compare(attr, "red")) {
-                        strcat(buf, ANSI_FG_RED);
-                    } else if (!string_compare(attr, "yellow")) {
-                        strcat(buf, ANSI_FG_YELLOW);
-                    } else if (!string_compare(attr, "green")) {
-                        strcat(buf, ANSI_FG_GREEN);
-                    } else if (!string_compare(attr, "cyan")) {
-                        strcat(buf, ANSI_FG_CYAN);
-                    } else if (!string_compare(attr, "blue")) {
-                        strcat(buf, ANSI_FG_BLUE);
-                    } else if (!string_compare(attr, "magenta")) {
-                        strcat(buf, ANSI_FG_MAGENTA);
-                    } else if (!string_compare(attr, "white")) {
-                        strcat(buf, ANSI_FG_WHITE);
+                    } else if (!string_compare(attr.c_str(), "black")) {
+                        out += ANSI_FG_BLACK;
+                    } else if (!string_compare(attr.c_str(), "red")) {
+                        out += ANSI_FG_RED;
+                    } else if (!string_compare(attr.c_str(), "yellow")) {
+                        out += ANSI_FG_YELLOW;
+                    } else if (!string_compare(attr.c_str(), "green")) {
+                        out += ANSI_FG_GREEN;
+                    } else if (!string_compare(attr.c_str(), "cyan")) {
+                        out += ANSI_FG_CYAN;
+                    } else if (!string_compare(attr.c_str(), "blue")) {
+                        out += ANSI_FG_BLUE;
+                    } else if (!string_compare(attr.c_str(), "magenta")) {
+                        out += ANSI_FG_MAGENTA;
+                    } else if (!string_compare(attr.c_str(), "white")) {
+                        out += ANSI_FG_WHITE;
 
-                    } else if (!string_compare(attr, "bg_black")) {
-                        strcat(buf, ANSI_BG_BLACK);
-                    } else if (!string_compare(attr, "bg_red")) {
-                        strcat(buf, ANSI_BG_RED);
-                    } else if (!string_compare(attr, "bg_yellow")) {
-                        strcat(buf, ANSI_BG_YELLOW);
-                    } else if (!string_compare(attr, "bg_green")) {
-                        strcat(buf, ANSI_BG_GREEN);
-                    } else if (!string_compare(attr, "bg_cyan")) {
-                        strcat(buf, ANSI_BG_CYAN);
-                    } else if (!string_compare(attr, "bg_blue")) {
-                        strcat(buf, ANSI_BG_BLUE);
-                    } else if (!string_compare(attr, "bg_magenta")) {
-                        strcat(buf, ANSI_BG_MAGENTA);
-                    } else if (!string_compare(attr, "bg_white")) {
-                        strcat(buf, ANSI_BG_WHITE);
+                    } else if (!string_compare(attr.c_str(), "bg_black")) {
+                        out += ANSI_BG_BLACK;
+                    } else if (!string_compare(attr.c_str(), "bg_red")) {
+                        out += ANSI_BG_RED;
+                    } else if (!string_compare(attr.c_str(), "bg_yellow")) {
+                        out += ANSI_BG_YELLOW;
+                    } else if (!string_compare(attr.c_str(), "bg_green")) {
+                        out += ANSI_BG_GREEN;
+                    } else if (!string_compare(attr.c_str(), "bg_cyan")) {
+                        out += ANSI_BG_CYAN;
+                    } else if (!string_compare(attr.c_str(), "bg_blue")) {
+                        out += ANSI_BG_BLUE;
+                    } else if (!string_compare(attr.c_str(), "bg_magenta")) {
+                        out += ANSI_BG_MAGENTA;
+                    } else if (!string_compare(attr.c_str(), "bg_white")) {
+                        out += ANSI_BG_WHITE;
                     } else {
                         abort_interp
                             ("Unrecognized attribute tag.  Try one of reset, bold, dim, underline, reverse, black, red, yellow, green, cyan, blue, magenta, white, bg_black, bg_red, bg_yellow, bg_green, bg_cyan, bg_blue, bg_magenta, or bg_white.");
                     }
 
-                    ptr2 = attr;
+                    attr.clear();
                     if (!*ptr) {
                         done++;
                     } else {
@@ -2332,23 +2329,18 @@ prim_textattr(PRIM_PROTOTYPE)
                 }
 
                 default:{
-                    *ptr2++ = *ptr++;
+                    attr += *ptr++;
                 }
             }
         }
-        totallen = strlen(buf);
-        totallen += oper[1].data.string->length();
-        totallen += strlen(ANSI_RESET);
-        if (totallen >= BUFFER_LEN) {
-            abort_interp("Operation would result in too long of a string.");
-        }
-        strcat(buf, oper[1].data.string->data.c_str());
+        /* c_str() keeps the old strcat stop-at-NUL behaviour. */
+        out += oper[1].data.string->data.c_str();
     }
-    strcat(buf, ANSI_RESET);
-
-
-
-    PushString(buf);
+    if (out.size() + strlen(ANSI_RESET) >= (size_t) BUFFER_LEN) {
+        abort_interp("Operation would result in too long of a string.");
+    }
+    out += ANSI_RESET;
+    push(arg, top, std::move(out));
 }
 
 

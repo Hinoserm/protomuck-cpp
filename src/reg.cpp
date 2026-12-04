@@ -216,8 +216,8 @@ reg_user_is_suspended(int user)
 /* '*' for zero or more unspecified characters, and */
 /* '|' for alternate patterns ('or'). */
 
-#undef  MAX_TRIX
-#define MAX_TRIX 4096
+/* Pattern pieces are copied into std::strings sized to the piece: the
+ * old fixed char[4096] copies overflowed on longer wizard-set patterns. */
 
 /* reg_wildcard_match    -- Handle '*'s in trivices */
 /* We return TRUE iff all the '*'-delimited substrings match 'str': */
@@ -251,18 +251,15 @@ reg_wildcard_match(char *trix, const char *str, int anchored_match)
         /* Copy next constant substring trix to a buf, since I  */
         /* dislike fns that gratuitously modify input:                  */
         {
-            char substring[MAX_TRIX];
             const char *match;
             int len = end - trix;
-
-            strncpy(substring, trix, len);
-            substring[len] = '\0';
+            std::string substring(trix, len);
 
             /* Set 'match' to loc of 'substring' in 'str', else fail: */
             if (anchored_match) {
-                match = !strncasecmp(str, substring, len) ? str : NULL;
+                match = !strncasecmp(str, substring.c_str(), len) ? str : NULL;
             } else {
-                match = strcasestr2(str, substring);
+                match = strcasestr2(str, substring.c_str());
             }
             if (!match)
                 return FALSE;
@@ -272,7 +269,7 @@ reg_wildcard_match(char *trix, const char *str, int anchored_match)
                 return !match[len];
 
             /* Succeed if remaining substrings match remaining 'str': */
-            if (reg_wildcard_match(end, match + strlen(substring), TRUE)) {
+            if (reg_wildcard_match(end, match + len, TRUE)) {
                 return TRUE;
             }
 
@@ -308,13 +305,10 @@ reg_alternation_match(char *trix, const char *str)
         /* Copy next wildcard trix to a buf, since I    */
         /* dislike fns that gratuitously modify input:  */
         {
-            char wildcard[MAX_TRIX];
-
-            strcpy(wildcard, trix);
-            wildcard[end - trix] = '\0';
+            std::string wildcard(trix, end - trix);
 
             /* Succeed if wildcard matches our 'str': */
-            if (reg_wildcard_match(wildcard, str, TRUE))
+            if (reg_wildcard_match(wildcard.data(), str, TRUE))
                 return TRUE;
 
             /* Fail if no more wildcards to try: */
@@ -400,19 +394,20 @@ reg_check_trix(void)
 int
 reg_email_is_a_jerk(const char *email)
 {
-    char buf[256], buf2[4096];
+    /* std::string paths: patterns of any length, no 256-byte buf */
+    std::string path = REG_JERK;
 
-    strcpy(buf, REG_JERK);
-    if (is_propdir(REG_OBJ, buf)) {
-        char *jerk;
+    if (is_propdir(REG_OBJ, path.c_str())) {
+        std::string next;
 
-        strcat(buf, "/");
-        while ((jerk = next_prop_name(REG_OBJ, buf2, buf))) {
-            strcpy(buf, jerk);
-            /* 'jerk' is now something like '@/jerks/chris@cs.univ.edu'; */
-            /* Bump 'jerk' pointer so it is instead 'chris@cs.univ.ecu': */
-            jerk = 1 + strrchr(jerk, '/');
-            if (reg_trix(jerk, email))
+        path += '/';
+        while (next_prop_name(REG_OBJ, next, path.c_str())) {
+            path = next;
+            /* 'path' is now something like '@/jerks/chris@cs.univ.edu'; */
+            /* take what follows the last '/': 'chris@cs.univ.edu' */
+            std::string jerk = path.substr(path.rfind('/') + 1);
+
+            if (reg_trix(jerk.data(), email))
                 return TRUE;
         }
     }
@@ -423,16 +418,18 @@ reg_email_is_a_jerk(const char *email)
 int
 name_is_bad(const char *name)
 {
-    char *jerk;
-    char buf[256], buf2[4096];
+    /* std::string paths: patterns of any length, no 256-byte buf */
+    std::string path = REG_NAME;
 
-    strcpy(buf, REG_NAME);
-    if (is_propdir(REG_OBJ, buf)) {
-        strcat(buf, "/");
-        while ((jerk = next_prop_name(REG_OBJ, buf2, buf))) {
-            strcpy(buf, jerk);
-            jerk = 1 + strrchr(jerk, '/');
-            if (reg_trix(jerk, name))
+    if (is_propdir(REG_OBJ, path.c_str())) {
+        std::string next;
+
+        path += '/';
+        while (next_prop_name(REG_OBJ, next, path.c_str())) {
+            path = next;
+            std::string pat = path.substr(path.rfind('/') + 1);
+
+            if (reg_trix(pat.data(), name))
                 return TRUE;
         }
     }

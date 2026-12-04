@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <netdb.h>
 #include <signal.h>
+#include <string>
 
 #if defined(HAVE_ERRNO_H)
 # include <errno.h>
@@ -235,7 +236,8 @@ queue_write(t_descr * d, char *format, ...)
     va_list args;
 
     va_start(args, format);
-    vsprintf(buf, format, args);
+    /* the ident username in a USER reply comes from the remote host */
+    vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
 
     if (writesocket(d->descriptor, buf, strlen(buf)) < 0) {
@@ -297,7 +299,9 @@ get_username(int a, int prt, int myprt)
         goto bad2;
 
     do {
-        result = read(fd, buf, sizeof(buf));
+        /* leave room for the terminator: index() and strncmp() below
+         * ran off the end of a full, unterminated reply */
+        result = read(fd, buf, sizeof(buf) - 1);
         lasterr = errno;
         if (result < 0) {
             if (!timeout--)
@@ -307,6 +311,7 @@ get_username(int a, int prt, int myprt)
     } while (result < 0 && lasterr == EAGAIN);
     if (result < 0)
         goto bad2;
+    buf[result] = '\0';
 
     ptr = index(buf, ':');
     if (!ptr)
@@ -326,8 +331,16 @@ get_username(int a, int prt, int myprt)
     ptr++;
     shutdown(fd, 2);
     close(fd);
-    if ((ptr2 = index(ptr, '\r')))
-        *ptr2 = '\0';
+    /* The username is the remote host's to choose. Only \r was cut,
+     * so "x\nHOST 7F000001,name" injected a forged HOST line into the
+     * MUCK's resolver cache. Keep printable, non-separator characters
+     * only, and a sane length. */
+    for (ptr2 = ptr; *ptr2; ptr2++) {
+        if (!isprint((unsigned char) *ptr2) || *ptr2 == ',' || ptr2 - ptr >= 64) {
+            *ptr2 = '\0';
+            break;
+        }
+    }
     if (!*ptr)
         return (0);
     return ptr;
@@ -343,15 +356,19 @@ get_username(int a, int prt, int myprt)
 const char *
 get_hostname(int a)
 {
-    static char buf[128];
+    static std::string buf;
     struct in_addr addr;
     struct hostent *he;
 
     addr.s_addr = htonl(a);
 
     he = gethostbyaddr(((char *) &addr), sizeof(addr), AF_INET);
-    if (he)
-        return strcpy(buf, he->h_name);
+    if (he) {
+        /* a std::string takes a PTR name of any length (up to 253
+         * characters) whole; the caller uses it before the next call */
+        buf = he->h_name;
+        return buf.c_str();
+    }
 
     else
         return NULL;
@@ -468,26 +485,28 @@ make_socket(int port, int a)
 void
 bind_to(const char *addr)
 {
-    char buf[MAX_COMMAND_LEN];
     struct sockaddr_in name;
     struct hostent *he;
     int port;
-    char *p;
 
-    strcpy(buf, addr);
+    /* split host:port as std::strings, so an argument of any length fits */
+    std::string spec = addr;
+    size_t colon = spec.find(':');
+    std::string host = spec.substr(0, colon);
+    std::string portstr = colon == std::string::npos ? std::string() : spec.substr(colon + 1);
 
-    for (p = buf; *p && (*p != ':'); p++) ;
-    if (*p)
-        *p++ = '\0';
-
-    if (*buf && (he = gethostbyname(buf)))
+    if (!host.empty() && (he = gethostbyname(host.c_str())))
         bcopy((char *) he->h_addr, (char *) &name.sin_addr, he->h_length);
     else
-        name.sin_addr.s_addr = INADDR_ANY;
+        name.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* not every interface */
 
-    if (!(port = atoi(p)))
+    if (!(port = atoi(portstr.c_str())))
         port = RESOLVER_PORT;
 
+    if (sockcnt >= (short) (sizeof(socks) / sizeof(socks[0]))) {
+        fprintf(stderr, "reslvd: too many -b, ignoring %s\n", addr); /* socks[] is fixed */
+        return;
+    }
     socks[sockcnt++] = make_socket(port, name.sin_addr.s_addr);
 }
 
@@ -541,7 +560,10 @@ main(int argc, char **argv, char **envt)
     }
 
     if (!sockcnt)
-        socks[sockcnt++] = make_socket(RESOLVER_PORT, INADDR_ANY);
+        /* reslvd takes commands from anyone who can reach it, so by
+         * default only the local machine can. Give an explicit bind
+         * address (0.0.0.0 for all) to serve a MUCK elsewhere. */
+        socks[sockcnt++] = make_socket(RESOLVER_PORT, htonl(INADDR_LOOPBACK));
 
     verb("Entering main loop.");
 

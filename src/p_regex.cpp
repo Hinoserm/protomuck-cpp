@@ -53,6 +53,28 @@ typedef struct {
 
 static muf_re muf_re_cache[MUF_RE_CACHE_ITEMS];
 
+/* PCRE's defaults allow 10 million match steps and unbounded recursion,
+ * so a backtracking pattern on a 64KB subject could stall the server
+ * or overflow the C stack inside one prim. Every cached pattern gets
+ * an extra block carrying tighter limits; pcre_exec then fails with
+ * PCRE_ERROR_MATCHLIMIT / RECURSIONLIMIT, which the prims report. */
+#define MUF_RE_MATCH_LIMIT 1000000
+#define MUF_RE_RECURSION_LIMIT 2000
+
+static void
+muf_re_set_limits(muf_re *re)
+{
+    if (!re->extra) {
+        re->extra = (pcre_extra *) pcre_malloc(sizeof(pcre_extra));
+        if (!re->extra)
+            return;
+        memset(re->extra, 0, sizeof(pcre_extra));
+    }
+    re->extra->flags |= PCRE_EXTRA_MATCH_LIMIT | PCRE_EXTRA_MATCH_LIMIT_RECURSION;
+    re->extra->match_limit = MUF_RE_MATCH_LIMIT;
+    re->extra->match_limit_recursion = MUF_RE_RECURSION_LIMIT;
+}
+
 void
 show_re_cache(dbref player)
 {
@@ -105,17 +127,12 @@ muf_re_get(struct shared_string *pattern, int flags, const char **errmsg)
                 pcre_free(re->extra);
 
             if (re->pattern && (--re->pattern->links == 0)) {
-                delete[]re->pattern;
+                delete re->pattern; /* made with new shared_string: not [] */
                 re->pattern = NULL;
             }
         } else {
             re->hits++;
-            if (!re->extra && re->hits > 2) {
-                re->extra = pcre_study(re->re, 0, &errstr);
-                if (errstr) {
-                    //abort_interp(errstr);
-                }
-            }
+            muf_re_set_limits(re);
             return re;
         }
     }
@@ -123,6 +140,7 @@ muf_re_get(struct shared_string *pattern, int flags, const char **errmsg)
     re->re = pcre_compile(DoNullInd(pattern), flags, errmsg, &erroff, NULL);
     if (re->re == NULL) {
         re->pattern = NULL;
+        re->extra = NULL;       /* freed above with the old pattern */
         return NULL;
     }
 
@@ -131,7 +149,11 @@ muf_re_get(struct shared_string *pattern, int flags, const char **errmsg)
 
     re->flags = flags;
     re->hits = 1;
-    re->extra = NULL;
+    /* study once up front (a NULL result only means nothing to
+     * optimize), then attach the limits */
+    re->extra = pcre_study(re->re, 0, &errstr);
+    (void) errstr;
+    muf_re_set_limits(re);
 
     return re;
 }
@@ -156,6 +178,10 @@ muf_re_error(int err)
             return "No substring.";
         case PCRE_ERROR_MATCHLIMIT:
             return "Match recursion limit exceeded.";
+#ifdef PCRE_ERROR_RECURSIONLIMIT
+        case PCRE_ERROR_RECURSIONLIMIT:
+            return "Match recursion depth limit exceeded.";
+#endif
         case PCRE_ERROR_CALLOUT:
             return "Internal error: callout error.";
         default:
@@ -898,15 +924,18 @@ prim_regfind_array(PRIM_PROTOTYPE)
      * -brevantes */
     for (ref = (dbref) 0; ref < db_top; ref++) {
         if (((who == NOTHING) ? 1 : (OWNER(ref) == who)) && checkflags(ref, check) && NAME(ref)) {
-            if (!*name)
+            /* the match used to run for an empty name too, with text
+             * still NULL: strcmp("", NULL) crashed the server */
+            if (!*name) {
                 array_appendref(&nw, ref);
-            else
-                text = (char *) NAME(ref);
-            if ((matchcnt = regmatch_exec(re, text)) < 0) {
-                if (matchcnt != PCRE_ERROR_NOMATCH)
-                    abort_interp(muf_re_error(matchcnt));
             } else {
-                array_appendref(&nw, ref);
+                text = (char *) NAME(ref);
+                if ((matchcnt = regmatch_exec(re, text)) < 0) {
+                    if (matchcnt != PCRE_ERROR_NOMATCH)
+                        abort_interp(muf_re_error(matchcnt));
+                } else {
+                    array_appendref(&nw, ref);
+                }
             }
         }
     }

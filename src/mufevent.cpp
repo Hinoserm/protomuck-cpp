@@ -485,11 +485,14 @@ broadcast_muf_event(char *event, struct inst *val, int queues, int exclusive)
  * If the exclusive flag is true, and if an item of the same event type
  * already exists in the queue, the new one will NOT be added.
  */
+#define MAX_QUEUED_MUF_EVENTS 4096
+
 void
 muf_event_add(struct frame *fr, char *event, struct inst *val, int exclusive)
 {
     struct mufevent *newevent;
     struct mufevent *ptr;
+    int queued = 1;
     std::scoped_lock lock{fr->mutex};
 
     ptr = fr->events;
@@ -498,7 +501,16 @@ muf_event_add(struct frame *fr, char *event, struct inst *val, int exclusive)
             return;
         }
         ptr = ptr->next;
+        queued++;
     }
+
+    /* Nothing bounded a program's event queue. While a MUF web page's
+     * program runs, every byte a visitor sends becomes event data
+     * (about 24 times its size), so streaming at it grew memory without
+     * limit. A program that has fallen this far behind loses the newest
+     * events instead. */
+    if (ptr && queued >= MAX_QUEUED_MUF_EVENTS)
+        return;
 
 
     if (exclusive && ptr && !strcmp(event, ptr->event)) {
